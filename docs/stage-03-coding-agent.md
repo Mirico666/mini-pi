@@ -61,11 +61,70 @@
 
 验证命令：`npm run check` → 15 个测试文件、98 个用例全部通过。
 
-## 二、文件与函数对照（仅 M3 新增 / 修改）
+## 二、功能触发入口与命令
+
+> M3 首次出现 print CLI（`packages/coding-agent/src/cli.ts`，根目录提供 `npm run cli -- ...`）。
+> 本节按 **M3 形态** 列入口与参数：当时还没有 `--continue` / `--resume`（M4 增加）和 `--compact`（M5 增加）。
+> 命令在仓库根目录执行。
+
+### 2.1 命令行参数速查
+
+| 参数 / 环境变量 | 作用 | 默认值 |
+|---|---|---|
+| `<prompt>` 位置参数 | 用户消息（多个位置参数以空格拼接） | — |
+| stdin（非 TTY） | 没有 prompt 且 stdin 不是终端时，读入全部 stdin 作为 prompt；无 prompt 且是 TTY 时打印用法并退出 1 | — |
+| `--model <id>` | 模型 id | `PI_MODEL`，缺省 `gpt-4o-mini` |
+| `--base-url <url>` | OpenAI 兼容服务地址 | `OPENAI_BASE_URL`，缺省 `https://api.openai.com/v1` |
+| `--api-key <key>` | API Key（与 `OPENAI_API_KEY` 二选一） | `OPENAI_API_KEY`；两者都为空时报错退出 1 |
+| `--max-tokens <n>` | 响应上限 | `PI_MAX_TOKENS`。注意：M3 / M4 只解析并保存该值，`streamFn` 尚未传给 `stream`；M5 起才作为 `stream` 的 `maxTokens` 传入 |
+| `--cwd <dir>` | 工作目录（工具 cwd、system prompt 的 cwd 段） | `process.cwd()` |
+| `--json` | 每个 Agent 事件输出一行 JSON | 关闭（默认流式打印文本 `text_delta`） |
+
+常用命令：
+
+```bash
+# 真实端点（需至少提供 OPENAI_API_KEY 或 --api-key）
+OPENAI_API_KEY=... npm run cli -- "读一下 README.md"
+
+# 指向本地 OpenAI 兼容服务（如 mock 服务）
+OPENAI_API_KEY=test npm run cli -- --base-url http://127.0.0.1:PORT/v1 "列出当前目录文件"
+
+# 逐行输出 AgentEvent
+OPENAI_API_KEY=... npm run cli -- --json "运行 npm test"
+
+# 指定模型 / 工作目录，或经 stdin 输入
+OPENAI_API_KEY=... npm run cli -- --model gpt-4o-mini --cwd ./sub "hi"
+echo "读取 package.json" | OPENAI_API_KEY=... npm run cli --
+```
+
+### 2.2 各功能点的触发入口与观察方式
+
+| 功能点 | 触发入口 | 观察 / 验证方式 |
+|---|---|---|
+| print CLI 全链路 | `npm run cli -- [参数] <prompt>`（等价于 `npx tsx packages/coding-agent/src/cli.ts ...`） | 默认流式打印助手文本，`stopReason` 为 `error` / `aborted` 时打印到 stderr；`--json` 逐行输出 Agent 事件；结束时有 `agent.state.errorMessage` 则打印并退出 1 |
+| read / bash / edit / write 工具 | **无斜杠命令**：由模型在响应里返回 `toolCall` 自动触发（prompt 里描述任务即可，例如「读取 README.md」「运行测试」「把 a 改成 b」），loop 走 M2 的 `prepareToolCall → executePreparedToolCall → finalizeExecutedToolCall` | 工具结果作为 `toolResult` 消息回填并继续下一轮；单测见 `read/write/edit/bash.test.ts`，端到端见 `agent-tools.test.ts` |
+| 工具注册表 / system prompt | CLI 自动调用 `createCodingToolDefinitions(cwd)`、`createCodingTools(cwd)`、`buildSystemPrompt({ cwd, selectedTools, toolSnippets, toolGuidelines, model })`；库调用可直接用这些函数 | 发出的请求带 system prompt 五段（preamble / tools / rules / model / cwd）与 4 个工具声明；`system-prompt.test.ts` 直接断言文本 |
+| 输出截断 | 自动：`read` 调 `truncateHead`，`bash` 的 `OutputAccumulator` 调 `truncateTail`；纯函数可单独调用 | `truncate.test.ts` 覆盖行 / 字节 / 首行超限 / 尾行部分保留 |
+| OpenAI 兼容适配器 | CLI 的 `streamFn` 调 `stream(model, context, options)`；库调用直接传 `model`（`api: "openai-completions"`）与 `context` | 需要 `--base-url` / `--api-key` 或环境变量；mock fetch 用例见 `openai-completions.test.ts`（文本 SSE、工具参数分片、`argumentsError`、HTTP 错误、`content_filter`、abort、请求体转换） |
+| 工具参数 JSON 修复 | 自动：适配器在 SSE 结束时调 `parseToolCallArguments`；失败写 `argumentsError`，下一轮 `prepareToolCall` 校验时转成错误 `toolResult` | 适配器单测 + 工具端到端覆盖 |
+| 端到端修复流程（3.10） | `npx vitest run packages/coding-agent/test/agent-tools.test.ts`（faux 脚本：bash 失败 → read → edit → bash 通过 → 最终回答） | 无需网络；断言工具结果顺序、`isError`、最终回答与文件内容 |
+
+### 2.3 测试 / 验证命令
+
+| 目的 | 命令 |
+|---|---|
+| 类型检查 + 全量测试 | `npm run check` |
+| 只做类型检查 | `npm run typecheck` |
+| 工具与截断单测 | `npx vitest run packages/coding-agent/test/truncate.test.ts packages/coding-agent/test/read.test.ts packages/coding-agent/test/write.test.ts packages/coding-agent/test/edit.test.ts packages/coding-agent/test/bash.test.ts` |
+| system prompt 用例 | `npx vitest run packages/coding-agent/test/system-prompt.test.ts` |
+| 端到端用例 | `npx vitest run packages/coding-agent/test/agent-tools.test.ts` |
+| OpenAI 适配器用例 | `npx vitest run packages/ai/test/openai-completions.test.ts` |
+
+## 三、文件与函数对照（仅 M3 新增 / 修改）
 
 > 图例同阶段一。M1/M2 已列过的文件不再重复，这里只列 M3 的 `coding-agent`、M3 的 `packages/ai` 适配器链路及其测试。
 
-### 2.1 `packages/coding-agent`：源文件与函数
+### 3.1 `packages/coding-agent`：源文件与函数
 
 | 本工程文件 | 原项目对应 | 本工程符号 | 原项目对应 | 状态与差异 |
 |---|---|---|---|---|
@@ -91,7 +150,7 @@
 | `src/utils/paths.ts` | 同名 | `PathInputOptions`、`getPathComparisonKey`、`normalizePath`、`resolvePath`；内部 `UNICODE_SPACES`、`getPlatformPathApi`、`normalizeWindowsShellPath` | 同名（`normalizeWindowsShellPath` 原为导出） | 裁剪：保留 5 个选项字段（`trim` / `expandTilde` / `homeDir` / `stripAtPrefix` / `normalizeUnicodeSpaces`） |
 | `src/utils/shell.ts` | 同名 | `ShellConfig`、`getShellConfig`、`getShellEnv`、`trackDetachedChildPid`、`untrackDetachedChildPid`、`killProcessTree`、`SHELL_COMMAND_ENV_VAR`、`WINDOWS_ENV_COMMAND_RUNNER`、`GIT_FOR_WINDOWS_SHELL_SUFFIX`；内部 `isLegacyWslBashPath`、`getBashShellConfig`、`isWindowsBashPath`、`shellPathExists`、`findExecutableOnPath`、`findGitBashOfGitOnPath`、`trackedDetachedChildPids`、`getTaskkillPath` | 同名 | 裁剪：删除 Windows PowerShell 相关（`POWERSHELL_ARGS` / `getPowerShellConfig` 等）与 `sanitizeBinaryOutput` |
 
-### 2.2 `packages/coding-agent`：测试
+### 3.2 `packages/coding-agent`：测试
 
 | 本工程文件 | 原项目对应 | 本工程符号 / 内容 | 状态 |
 |---|---|---|---|
@@ -103,7 +162,7 @@
 | `test/system-prompt.test.ts` | 同名 | 4 个用例 | 改写 |
 | `test/agent-tools.test.ts` | 无 | 1 个端到端用例 + 本地辅助 `messageText` | `[新增]` |
 
-### 2.3 `packages/ai`：M3 真实 provider 链路
+### 3.3 `packages/ai`：M3 真实 provider 链路
 
 | 本工程文件 | 原项目对应 | 本工程符号 | 原项目对应 | 状态与差异 |
 |---|---|---|---|---|
@@ -117,7 +176,7 @@
 | `packages/ai/package.json` | 同名 | - | - | 删除 `partial-json` 依赖 |
 | 根 `package.json` | 原仓库根配置 | - | - | 新增脚本 `"cli": "tsx packages/coding-agent/src/cli.ts"`；devDependencies 删除 `@types/cross-spawn` |
 
-### 2.4 删除文件
+### 3.4 删除文件
 
 | 本工程删除的文件 | 原项目对应 | 删除原因 |
 |---|---|---|
@@ -129,12 +188,12 @@
 | `packages/coding-agent/src/utils/tools-manager.ts` | 同名 | 仅被 find / grep 使用，随二者删除并推迟到 M6 |
 | `packages/coding-agent/test/search.test.ts`、`test/grep.test.ts` | 无 | 随 ls / find / grep 工具删除 |
 
-## 三、M3 新增功能的调用链路
+## 四、M3 新增功能的调用链路
 
 > 本阶段新增四条链路：print CLI 启动、工具注册与 system prompt、OpenAI 适配器、各工具执行。
-> M1 的事件流、M2 的 loop 见阶段一/二；M4 在 CLI 首尾插入的会话读写不在本节重复（见阶段四 3.1）。
+> M1 的事件流、M2 的 loop 见阶段一/二；M4 在 CLI 首尾插入的会话读写不在本节重复（见阶段四 4.1）。
 
-### 3.1 print CLI 启动链路（M3 形态）
+### 4.1 print CLI 启动链路（M3 形态）
 
 ```text
 cli.ts main()
@@ -167,9 +226,9 @@ cli.ts main()
   └─ 非 --json 时补一个换行；agent.state.errorMessage 存在 → 输出并 exit(1)
 ```
 
-M4 在当前 `cli.ts` 中还有两处插入：启动前根据 `--continue` / `--resume` 构造 `SessionManager` 并把 `cwd` 换成 `sessionManager.getCwd()`，以及 `initialState.messages` / `message_end` 的会话读写；详见阶段四 3.1。
+M4 在当前 `cli.ts` 中还有两处插入：启动前根据 `--continue` / `--resume` 构造 `SessionManager` 并把 `cwd` 换成 `sessionManager.getCwd()`，以及 `initialState.messages` / `message_end` 的会话读写；详见阶段四 4.1。
 
-### 3.2 工具注册与 system prompt 链路
+### 4.2 工具注册与 system prompt 链路
 
 ```text
 createCodingToolDefinitions(cwd)            // 给 prompt 提供 snippet/guideline 的元数据
@@ -213,7 +272,7 @@ buildSystemPrompt(input)
 
 生成的字符串进入 `Agent.initialState.systemPrompt` → `createInitialSystemMessage` 把它作为 system 消息的 `content` 并附带 `toolsAdded`；OpenAI 适配器再通过 `collapseSystemMessages` + `getSystemMessageText` 送回请求。也就是说 prompt 文本只有这一条来源，M3 不走 transcript 的 per-section 增量。
 
-### 3.3 OpenAI 适配器请求 / 流事件链路
+### 4.3 OpenAI 适配器请求 / 流事件链路
 
 ```text
 stream(model, context: TranscriptContext, options)
@@ -279,7 +338,7 @@ stream(model, context: TranscriptContext, options)
 
 `parseToolCallArguments`（`json-parse.ts`）先经 `repairJson` / `parseJsonWithRepair` 修复并 JSON.parse；失败时返回 `argumentsError` 而不抛错。`streamAssistantResponse`（M2）消费以上事件并转换为 `message_start` / `message_update` / `message_end`。
 
-### 3.4 工具执行链路（从 loop 的 `prepareToolCall` 进入）
+### 4.4 工具执行链路（从 loop 的 `prepareToolCall` 进入）
 
 所有工具都经 M2 的 `prepareToolCall → executePreparedToolCall → finalizeExecutedToolCall` 调用；进入 `execute` 前的 `params` 已由 `validateToolArguments` 用 TypeBox schema 校验并 coerce。各工具内部链路：
 
@@ -361,7 +420,7 @@ stream(model, context: TranscriptContext, options)
     │    └─ exitCode !== 0 → { content, details, isError: true }（文本追加 "Command exited with code N"）
     │       否则 → { content, details }
   ```
-### 3.5 公共辅助工具在链路中的位置
+### 4.5 公共辅助工具在链路中的位置
 
 - **`truncate.ts`**：`truncateHead` 用于 read 输出；`truncateTail` 用于 bash 的 `OutputAccumulator` 尾部窗口；`splitLinesForCounting`、`formatSize` 等在内部被这些函数调用。
 - **`file-mutation-queue.ts`**：`withFileMutationQueue(absolutePath, fn)` 按 `getMutationQueueKey`（Windows 大小写折叠）串行化同一文件的 write/edit；队列锁持续到 fn 的 Promise settle。
@@ -369,7 +428,7 @@ stream(model, context: TranscriptContext, options)
 - **`path-utils.ts` / `utils/paths.ts`**：所有工具先用 `resolveToCwd`（内部 `resolvePath(filePath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true })`）解析路径；`read` 额外用 `resolveReadPathAsync` 做兼容变体查找（内部用 `pathExists`）。
 - **`utils/child-process.ts` / `utils/shell.ts`**：bash 执行使用 `waitForChildProcess` 等待退出（处理继承 stdio 句柄不释放的情况）；`getShellConfig` 选择平台 shell（POSIX / Windows bash / Git Bash），`getShellEnv` 组装环境，`trackDetachedChildPid` / `untrackDetachedChildPid` 记录子进程，`killProcessTree` 在超时/abort 时杀整个进程树（Windows 用 taskkill，POSIX 杀进程组）。
 
-### 3.6 端到端串起来（步骤 3.10）
+### 4.6 端到端串起来（步骤 3.10）
 
 `agent-tools.test.ts` 的链路：
 
@@ -384,7 +443,7 @@ agent.prompt("check.js 的测试失败了，修好它")
 断言 toolResult 顺序与 isError、最终回答、文件内容与 agent_end 为最后一个事件
 ```
 
-## 四、核心行为说明
+## 五、核心行为说明
 
 1. **工具 schema 与校验**：工具用 `typebox` 写 JSON Schema，`validateToolArguments`（M2）用
    `@earendil-works/pi-schema` 编译并 `coerce: true`。
@@ -407,7 +466,7 @@ agent.prompt("check.js 的测试失败了，修好它")
 8. **system prompt**：默认 5 段 `preamble / tools / rules / model / cwd`；仅当选中 bash 且没有
    grep/find/ls 时给出 bash 文件操作规则；工具 snippet/guideline 来自工具定义。
 
-## 五、与原实现的差异
+## 六、与原实现的差异
 
 ### 1. 工具能力的裁剪（当前验收必需行为之外全部删除）
 
@@ -478,7 +537,7 @@ agent.prompt("check.js 的测试失败了，修好它")
 - `packages/ai`：删除 `partial-json`；`packages/coding-agent`：删除 `cross-spawn`；根：删除 `@types/cross-spawn`。
 - `package-lock.json` 由 `npm install` 更新。
 
-## 六、遗留到后续阶段
+## 七、遗留到后续阶段
 
 - M4：SessionManager / JSONL 持久化、session 树、`--continue` / `--resume`、分支。
 - M5：`convertToLlm` 完整策略、错误重试/退避、上下文溢出与 compact。

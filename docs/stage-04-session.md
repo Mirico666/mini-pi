@@ -51,11 +51,70 @@ CLI 冒烟（临时 mock OpenAI 服务，不提交脚本）：
 - 第 2 次 `--continue`：输出 `reply-2`，请求消息角色 `system,user,assistant,user`，tools 4 个。
 - 第 3 次 `--resume <file>`：输出 `reply-3`，请求消息角色 `system,user,assistant,user,assistant,user`；最终文件 8 行连续 entry。
 
-## 二、文件与函数对照（仅 M4 新增 / 修改）
+## 二、功能触发入口与命令
+
+> M4 在 M3 print CLI 上加入会话持久化：`--continue` / `--resume` 选择已有会话，其余运行自动写 JSONL。
+> 本节按 **M4 形态** 列入口（当时还没有 M5 的 `--compact`，`--model` 缺省仍是 `PI_MODEL ?? "gpt-4o-mini"`）。
+> 命令在仓库根目录执行。
+
+### 2.1 命令行参数速查（仅列 M4 新增 / 变化项）
+
+| 参数 / 环境变量 | 作用 | 说明 |
+|---|---|---|
+| `--continue` | 恢复当前 cwd 最近的会话继续 | 等价 `SessionManager.continueRecent(cwd)`；默认目录 `~/.pi/agent/sessions/--<cwd>--/` 按 mtime 找最近 `.jsonl`；无会话时退化为新建 |
+| `--resume <session.jsonl>` | 打开指定会话文件继续 | 必须带路径（缺路径抛 `--resume requires a session file path`）；与 `--continue` 互斥（同时传抛 `--resume and --continue cannot be used together`） |
+| `--cwd <dir>` | 新会话的工作目录；对 `--resume` 是 header cwd 的覆盖 | 不传 `--cwd` 时恢复会话用 header 中记录的 cwd |
+| `PI_CODING_AGENT_DIR` | 覆盖 agent 根目录（默认 `~/.pi/agent`） | 会话文件位于 `<agentDir>/sessions/--<cwd>--/<ISO 时间戳>_<uuidv7>.jsonl` |
+| `--json` / `--model` / `--base-url` / `--api-key` / `--max-tokens` / `<prompt>` / stdin | 同 M3 | `--max-tokens` 在 M4 仍未透传给 `stream` |
+
+常用命令（用 `PI_CODING_AGENT_DIR` 隔离会话目录，便于观察）：
+
+```bash
+export PI_CODING_AGENT_DIR=/tmp/pi-sessions
+
+# 1) 新建会话并落盘
+OPENAI_API_KEY=... npm run cli -- "first question"
+
+# 2) 恢复当前 cwd 最近的会话
+OPENAI_API_KEY=... npm run cli -- --continue "follow up"
+
+# 3) 恢复指定会话文件
+SESSION=$(find /tmp/pi-sessions -name '*.jsonl' | head -1)
+OPENAI_API_KEY=... npm run cli -- --resume "$SESSION" "third question"
+
+# 4) 查看落盘内容（每行一个 SessionEntry）
+cat "$SESSION"
+```
+
+### 2.2 各功能点的触发入口与观察方式
+
+| 功能点 | 触发入口 | 观察 / 验证方式 |
+|---|---|---|
+| 新建会话 | CLI 不带 `--resume` / `--continue`；库：`SessionManager.create(cwd, sessionDir?)` | 文件路径已确定但未创建；出现首条 user/assistant 消息才创建文件 |
+| 打开指定会话 | `--resume <session.jsonl>`；库：`SessionManager.open(path, sessionDir?, cwdOverride?)` | 加载 JSONL，leaf = 最后一条非 header 条目；后续追加挂在该叶子下 |
+| 续最近的会话 | `--continue`；库：`SessionManager.continueRecent(cwd, sessionDir?)` | 在默认会话目录按 mtime 倒序找最近 `.jsonl`；无匹配则新建 |
+| 消息写入 JSONL（懒落盘） | 自动：CLI 每次 `message_end` 调 `sessionManager.appendMessage(event.message)`；新会话初始 system 消息由 CLI 在开头手动 append（只进内存） | 只有 system 时不落盘；首条 user 消息触发 `mkdir + openSync(wx)` 写 header 与全部内存条目，之后每行 `appendFileSync`；`cat <session>.jsonl` 可见 `session` header 与 `message` 条目 |
+| 恢复上下文 | 自动：CLI 启动时调 `sessionManager.buildSessionContext().messages` 作为 `Agent.initialState.messages` | `--resume` / `--continue` 后首轮请求带历史消息；不会重复插入 system |
+| system 增量落盘与回放 | 自动：`declareToolChanges` 产生的 system 消息在 `message_end` 作为普通 `message` 条目落盘；恢复时由 transcript 合并 | `--continue` 后请求的 system prompt / tools 与上一轮一致；`session-manager.test.ts` 的 system replay 用例 |
+| 会话文件位置 / 目录规则 | 默认 `<agentDir>/sessions/--<cwd 去掉前导斜杠并把 / \ : 换成 ->--/`；`PI_CODING_AGENT_DIR` 覆盖根目录 | `find "$PI_CODING_AGENT_DIR" -name '*.jsonl'`；文件名 `<ISO 时间戳，把 : 和 . 换成 ->_<uuidv7>.jsonl` |
+| 会话管理器库入口 | `getCwd()`、`getSessionDir()`、`getEntries()`、`appendMessage(message)`、`buildSessionContext()`；独立函数 `loadEntriesFromFile(file)`、`findMostRecentSession(dir, cwd?)`、`getDefaultSessionDir(cwd)` | 单测 `session-manager.test.ts` 用临时目录直接验证 |
+
+### 2.3 测试 / 验证命令
+
+| 目的 | 命令 |
+|---|---|
+| 类型检查 + 全量测试 | `npm run check` |
+| 只做类型检查 | `npm run typecheck` |
+| 只跑会话管理器用例（懒落盘、open 恢复、resume、system replay、continueRecent 等） | `npx vitest run packages/coding-agent/test/session-manager.test.ts` |
+
+> 本阶段没有 `/tree`、`/fork`、`/clone` 命令，也不支持 `--resume` 无参列出会话（都推迟到 M6）。
+> M5 起 CLI 改由 `AgentSession` 接管持久化并新增 `--compact`，命令差异见阶段五第二节。
+
+## 三、文件与函数对照（仅 M4 新增 / 修改）
 
 > 图例同阶段一。M1–M3 已列过的文件与符号不再重复，这里只列 M4 新增 / 修改内容。
 
-### 2.1 新增文件
+### 3.1 新增文件
 
 | 本工程文件 | 原项目对应 | 本工程符号 | 原项目对应 | 状态与差异 |
 |---|---|---|---|---|
@@ -67,7 +126,7 @@ CLI 冒烟（临时 mock OpenAI 服务，不提交脚本）：
 | 同上 | 同上 | 内部：`_setSessionFile`、`_loadEntries`、`_buildIndex`、`_rewriteFile`、`_hasConversation`、`_persist`、`_appendEntry` | 同名 | `_loadEntries` 只取 header 并 `_buildIndex`（无旧版本迁移）；`_buildIndex` 只建 `byId` 与 `leafId`（无 label 表） |
 | `packages/coding-agent/test/session-manager.test.ts` | 原仓库对应 `test/session-manager/{tree-traversal,save-entry,load-entries,file-operations,labels}.test.ts` 等 | 10 个用例；本地辅助 `makeTempDir`、`makeUsage`、`userMsg`、`assistantMsg`、`msgEntry`、`textOf`、`readJsonl`、`sessionFiles`、`onlySessionFile`、`buildContextTexts`、`toolA` / `toolB` | 无同名单文件 | `[新增]` 整个测试文件（按 M4 收窄后的主流程重写 / 挑选） |
 
-### 2.2 修改文件
+### 3.2 修改文件
 
 | 本工程文件 | 原项目对应 | 本阶段修改内容 | 状态 |
 |---|---|---|---|
@@ -77,7 +136,7 @@ CLI 冒烟（临时 mock OpenAI 服务，不提交脚本）：
 | `packages/coding-agent/src/index.ts` | 同名 | 新增导出 `core/session-manager.ts` | 收窄导出 |
 | `packages/coding-agent/src/cli.ts` | 原 print CLI `[新增]` 文件 | `PrintArgs` 增加 `continue` / `resume`、`cwd` 改为 `string \| undefined`；`parseArgs` 解析 `--continue`、`--resume <file>`（互斥、缺路径报错）；`main` 增加会话管理器选择、恢复消息、初始 system 落盘、`message_end` 追加持久化；`streamFn` 未使用的首参改 `_model` | 在 M3 自写 CLI 基础上扩展；`/tree` `/fork` `/clone` 命令未加入 |
 
-### 2.3 删除 / 简化说明（本阶段没有移植的原项目代码）
+### 3.3 删除 / 简化说明（本阶段没有移植的原项目代码）
 
 - **条目与上下文类型**：`UsageEntry`、`CustomEntry`、`LabelEntry`、`SessionInfoEntry`、`SessionTreeNode`、`NewSessionOptions`、`ThinkingLevelChangeEntry`、`ModelChangeEntry`、`CompactionEntry`、`BranchSummaryEntry`、`CustomMessageEntry`、`ContextEditEntry`、`ProjectedSessionEntry`、`SessionProjection`、`SessionInfo`、`ReadonlySessionManager`、`SessionListProgress`、`SessionFileCandidate`。
 - **非对话条目与标签**：`appendUsage` / `appendCustomEntry` / `appendSessionInfo` / `getSessionName` / `appendLabelChange` / `getLabel`，以及 `labelsById` / `labelTimestampsById`。
@@ -90,12 +149,12 @@ CLI 冒烟（临时 mock OpenAI 服务，不提交脚本）：
 - **header 扫描细节**：`SESSION_HEADER_READ_BUFFER_SIZE`、`MAX_SESSION_HEADER_SCAN_BYTES`、`SessionHeaderScanLimitError`、`readSessionHeaderForDiscovery`、超大 header 预加载回退。
 - **原文简化点**：`readSessionHeader` 用 `readFileSync` 整文件按行查找（原文分块读取并限制 1MB）；`config.ts` 的 `getSessionsDir()` 未保留，会话根目录由 `getDefaultSessionDirPath` 直接拼 `getAgentDir()/sessions/...`。
 
-## 三、M4 新增功能的调用链路
+## 四、M4 新增功能的调用链路
 
 > 只描述 M4 新增 / 改动的链路；M3 已有的 `parseArgs → createCodingToolDefinitions / buildSystemPrompt →
 > new Agent → agent.prompt → 事件订阅` 见阶段三文档。
 
-### 3.1 总览
+### 4.1 总览
 
 ```text
 cli.ts main()
@@ -116,7 +175,7 @@ cli.ts main()
                   └─ 已落盘后：appendFileSync 追加当前条目一行
 ```
 
-### 3.2 三条会话入口的内部链路
+### 4.2 三条会话入口的内部链路
 
 | 入口 | 调用链 | 结果 |
 |---|---|---|
@@ -124,7 +183,7 @@ cli.ts main()
 | 恢复 `SessionManager.open(path, sessionDir?, cwdOverride?)` | `resolvePath(path)` → 未传 cwdOverride 时 `readSessionHeader(path)` 取 `header.cwd` → `new SessionManager(cwd, …, sessionFile)` → `_setSessionFile` → `loadEntriesFromFile` → `_loadEntries`（取 header、保留 `fileEntries`） → `_buildIndex`（重建 `byId`、`leafId`=最后一条非 header 条目） → `flushed=true`；空文件建 header 并写入；非 session 文件抛错 | 复用已有文件，后续 append 接到最后叶子 |
 | 续最近 `SessionManager.continueRecent(cwd, sessionDir?)` | `getDefaultSessionDir(cwd)`（`~/.pi/agent/sessions/--<cwd 转义>--`，不存在则创建） → `findMostRecentSession(dir[, cwd])`：读 `.jsonl` 按 `mtimeMs` 倒序，逐个 `readSessionHeader`；仅在自定义 `sessionDir` 时再用 `sessionCwdMatches` 比较 header cwd → 命中则 `new SessionManager(…, mostRecent)` 走 `_setSessionFile`；否则 `newSession()` | 无会话时退化为新建 |
 
-### 3.3 消息写入链（从 Agent 事件到 JSONL）
+### 4.3 消息写入链（从 Agent 事件到 JSONL）
 
 1. `cli.ts` 在 `agent.subscribe` 里监听 `message_end`，调用 `sessionManager.appendMessage(event.message)`。
 2. `appendMessage` 生成 `SessionMessageEntry`（`generateId(byId)` 8 位 hex，冲突退回完整 UUID；`parentId = leafId`；`timestamp = now`），交给 `_appendEntry`。
@@ -136,7 +195,7 @@ cli.ts main()
 5. 写盘抛错时 `_appendEntry` 回滚内存：`fileEntries.pop()`、`byId.delete(entry.id)`、`leafId = previousLeafId`，再抛出。
 6. system 增量走同一链路：`agent-loop` 的 `declareToolChanges` 产生带 `sections` / `toolsAdded` / `toolsRemoved` 的 system 消息，`message_end` 时作为普通 `message` 条目落盘；恢复后由 `getCurrentSystemMessage` / `getCurrentTools` 合并（OpenAI 适配器请求时同样调用 `collapseSystemMessages` / `getCurrentTools`）。
 
-### 3.4 恢复上下文的链路
+### 4.4 恢复上下文的链路
 
 ```text
 SessionManager.buildSessionContext()
@@ -153,7 +212,7 @@ SessionManager.buildSessionContext()
 - `cli.ts` 把这份 `messages` 作为 `Agent` 的 `initialState.messages`；`createMutableAgentState` 仅在 `messages[0]` 不是 system 时才补初始 system，因此带 system 的持久化会话恢复后不会重复插入 system 提示。
 - 恢复后的 system prompt 与工具声明来自历史中的 system 消息，而不是重新计算；当前会话格式里只有 message 条目，所有路径上的条目都会按顺序成为模型消息。
 
-## 四、核心行为说明
+## 五、核心行为说明
 
 1. **JSONL 结构**：第一行 `SessionHeader`：`{ type: "session", version: 3, id, timestamp, cwd }`；后续每行一个 `SessionMessageEntry`：`{ type: "message", id, parentId, timestamp, message }`。`id` 为 8 位 hex（碰撞检查，失败退回完整 UUID）；会话 `id` 为 UUIDv7。
 2. **目录与文件名**：默认目录 `getAgentDir()/sessions/--<cwd 去掉开头斜杠、把 / \ : 换成 ->--`；文件名 `<ISO 时间戳，把 : 和 . 换成 ->_<sessionId>.jsonl`。支持 `PI_CODING_AGENT_DIR` 覆盖 agent 目录。
@@ -163,7 +222,7 @@ SessionManager.buildSessionContext()
 6. **system 增量持久化**：CLI 新建会话时先把 `agent.state.messages[0]`（`createInitialSystemMessage` 生成的初始 prompt + `toolsAdded`）写入 session；Agent 循环后续产生的 system 消息（`declareToolChanges` 等）在 `message_end` 时按普通 message entry 落盘，保持原有 `sections` / `toolsAdded` / `toolsRemoved` 字段。恢复后用 `getCurrentSystemMessage` / `getCurrentTools` replay 出合并后的 sections 与当前工具集（OpenAI 适配器本身也调用 `collapseSystemMessages` / `getCurrentTools`）。
 7. **resume / continue**：`--continue` 用 `continueRecent(cwd)` 在默认目录（或自定义 `sessionDir`）中按 mtime 找最近且 header cwd 匹配的会话；`--resume <file>` 调 `open(file)`；恢复后把 `buildSessionContext().messages` 作为 `Agent` 的 `initialState.messages`，订阅的 `message_end` 继续追加到同一文件。无匹配时新建会话。
 
-## 五、与原实现的差异
+## 六、与原实现的差异
 
 ### 1. `session-manager.ts` 的裁剪范围
 
@@ -194,7 +253,7 @@ SessionManager.buildSessionContext()
 
 原仓库 `test/session-manager/` 有 8 个测试文件（含 200k 条目深链、超长文件、并发 / 取消列表、迁移、自定义 session id 等）；M4 用 10 个用例覆盖当前主流程子集（append 链、load 坏行 / 补换行、open 恢复与续写、buildSessionContext 路径规则、懒落盘、resume、system replay、continueRecent、Agent 恢复全流程）。树 / 分支、非对话条目与内存模式的用例随功能删除。
 
-## 六、遗留到后续阶段
+## 七、遗留到后续阶段
 
 - M5：`CompactionEntry`、`appendCompaction`、`buildContextEntries` / `buildSessionProjection` 压缩裁剪、`SessionContext.thinkingLevel/model`；
 - M6：`AgentSession` 统一运行时（由它负责消息持久化 / 恢复，替换 CLI 内的临时逻辑）、交互 CLI 的 `/tree` `/fork` `/clone` 命令与 session 选择器、`--resume` 无参列表；补回本轮删除的非对话条目（usage / custom / label / session_info 及 `getTree` / `getChildren` / `getEntry` / `getLeafId` / `getHeader` / `branch` / `resetLeaf` / `getBranch` / `createBranchedSession`）、`inMemory`、`NewSessionOptions` / `assertValidSessionId`、`getSessionsDir`、`custom_message` / `branch_summary` / `context_edit` 条目与扩展相关持久化；

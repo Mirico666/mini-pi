@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Agent } from "@mini-pi/agent";
+import { Agent, type AgentMessage } from "@mini-pi/agent";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@mini-pi/ai";
 import {
 	buildSystemPrompt,
@@ -10,12 +10,11 @@ import {
 	createCodingTools,
 } from "../src/index.ts";
 
-function messageText(message: { content: unknown }): string {
+function messageText(message: AgentMessage): string {
+	if (message.role === "compactionSummary") return message.summary;
 	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
 	return message.content
-		.filter((block: any) => block.type === "text")
-		.map((block: any) => block.text)
+		.flatMap((block) => (block.type === "text" ? [block.text] : []))
 		.join("\n");
 }
 

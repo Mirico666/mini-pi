@@ -71,12 +71,61 @@
 3. 通用 `EventStream`（队列与等待者衔接、异步迭代、`result()`）与 `AssistantMessageEventStream`（`done/error` 解析、`durationMs` 计时三条规则）。
 4. 脚本化假模型：队列脚本、每 4 字符分片输出文本与工具调用参数、usage 估算、abort、空队列与脚本错误。
 
-## 三、M1 功能的调用链路
+## 三、功能触发入口与命令
+
+> M1 只有 `@mini-pi/ai` 库入口与 vitest 用例，没有 CLI、没有真实网络调用；本节给出每项功能的
+> 调用入口与验证命令，命令都在仓库根目录 `D:/study_ai/mini-pi` 执行。
+
+### 3.1 库入口速查
+
+| 功能点 | 触发入口 | 说明 |
+|---|---|---|
+| 脚本化假模型 | `const faux = createFauxCore()`；`faux.setResponses([...])`；`faux.stream(faux.getModel(), normalizeContext({ messages }), { signal? })`（或 `faux.streamSimple`） | 同步返回 `AssistantMessageEventStream`；每次 `stream` 消耗队列一条响应（`faux.state.callCount` 计数）；队列为空返回 `No more faux responses queued` 错误事件。`stream` 的 context 是带品牌的 `TranscriptContext`，用 `normalizeContext` 生成（M2 起签名如此） |
+| 构造脚本响应 | `fauxAssistantMessage(content, { stopReason?, errorMessage?, timestamp? })`；`content` 可用 `fauxText(text)`、`fauxToolCall(name, arguments, id)` 或数组 | 工具调用用 `{ stopReason: "toolUse" }` + `fauxToolCall`；错误响应用 `{ stopReason: "error", errorMessage }`；`aborted` 模拟中止 |
+| 消费事件流 | `for await (const event of stream)` 逐条消费；或 `await stream.result()` 只等最终消息 | 终态只有 `done`（`reason: stop \| length \| toolUse`）或 `error`（`reason: error \| aborted`）；`result()` 与终态事件是同一个 `AssistantMessage` |
+| 事件流基础设施 | `createAssistantMessageEventStream()`；或直接 `new EventStream(...)`（用法见 `packages/ai/test/event-stream.test.ts` 的 `makeAssistant`） | 手动 `push` / `end`，验证队列、等待者、`durationMs` 回填三条规则 |
+| 中止 | `const controller = new AbortController()`；`controller.abort()`；把 `controller.signal` 作为第三个参数传入 `stream(..., { signal })` | 在下一个分片检查点产出 `error` 事件（`reason: "aborted"`），最终消息 `stopReason: "aborted"` |
+
+最小调用示例（库调用，无 CLI）：
+
+```ts
+import {
+	createFauxCore,
+	fauxAssistantMessage,
+	fauxText,
+	normalizeContext,
+} from "@mini-pi/ai";
+
+const faux = createFauxCore();
+faux.setResponses([fauxAssistantMessage([fauxText("hello")])]);
+
+const context = normalizeContext({
+	messages: [{ role: "user", content: "hi", timestamp: 1 }],
+});
+const stream = faux.stream(faux.getModel(), context);
+for await (const event of stream) console.log(event.type);
+const final = await stream.result();
+console.log(final.stopReason, faux.state.callCount);
+```
+
+### 3.2 测试 / 验证命令
+
+| 目的 | 命令 |
+|---|---|
+| 类型检查 + 全量测试（本阶段为 2 个测试文件 15 个用例） | `npm run check` |
+| 只做类型检查 | `npm run typecheck` |
+| 只跑事件流用例 | `npx vitest run packages/ai/test/event-stream.test.ts` |
+| 只跑假模型用例 | `npx vitest run packages/ai/test/faux.test.ts` |
+
+> 本阶段没有启动 CLI 的命令（M1 明确不移植原仓库 `packages/ai/src/cli.ts` 的 OAuth 登录 CLI）；
+> `npm run cli` 到 M3 才有。
+
+## 四、M1 功能的调用链路
 
 > 本阶段只引入「脚本化假模型 → 事件流 → 最终 `AssistantMessage`」这一条链路。
 > 真实 provider（M3）与 transcript 归一化（M2）不在本阶段，下面只写 M1 自身机制；凡后续阶段改了签名的地方会单独注明。
 
-### 3.1 准备脚本：从内容块到 `AssistantMessage`
+### 4.1 准备脚本：从内容块到 `AssistantMessage`
 
 ```text
 fauxText(text)                      → { type: "text", text }
@@ -94,7 +143,7 @@ createFauxCore()
 setResponses(responses)             → 覆盖整个脚本队列
 ```
 
-### 3.2 一次 `stream` 调用
+### 4.2 一次 `stream` 调用
 
 ```text
 stream(requestModel, context, streamOptions)
@@ -118,7 +167,7 @@ stream(requestModel, context, streamOptions)
 
 `streamSimple` 只是 `stream` 的直通包装；M2 起 `context` 的类型从 `Context` 变为 `TranscriptContext`（M2 新增），逻辑不变。
 
-### 3.3 `streamWithDeltas`：把一条完整消息拆成协议事件
+### 4.3 `streamWithDeltas`：把一条完整消息拆成协议事件
 
 ```text
 partial = { ...message, content: [], stopReason: "pending" }     // 边流边更新的载体
@@ -150,7 +199,7 @@ abort() = createAbortedMessage(partial) → push({type:"error", reason:"aborted"
 
 外层 `queueMicrotask` 的 `try/catch` 会捕获 `streamWithDeltas` 抛出的错误：生成 `createErrorMessage`，`push error` 并 `end(message)`。每次 `push` 与 `end` 都会触发 `AssistantMessageEventStream` 的计时逻辑（`done/error` 或 `end(result)` 时回填 `durationMs`）。
 
-### 3.4 事件流基础设施：`EventStream` / `AssistantMessageEventStream`
+### 4.4 事件流基础设施：`EventStream` / `AssistantMessageEventStream`
 
 ```text
 调用方拿到流后：
@@ -167,7 +216,7 @@ abort() = createAbortedMessage(partial) → push({type:"error", reason:"aborted"
   - 构造时记录 `#startedAt = Date.now()` 与 `#startedAtMonotonic = performance.now()`。
   - 覆写 `push/end`：遇到最终消息时调用 `#time(message)`，仅在 `!done`、消息尚无 `durationMs`、且 `message.timestamp >= startedAt`（不是别处已开始、这里仅转发的消息）时，写入 `max(0, round(performance.now() - startedAtMonotonic))`。
 
-### 3.5 事件协议与消费约定
+### 4.5 事件协议与消费约定
 
 ```text
 正常流：start → [ text_start → text_delta* → text_end | toolcall_start → toolcall_delta* → toolcall_end ]* → done
@@ -178,7 +227,7 @@ abort() = createAbortedMessage(partial) → push({type:"error", reason:"aborted"
 - `text_delta` 只保证 `delta` 是新增片段；`toolcall_delta` 在 M1 仅提供 `JSON.stringify(arguments)` 的文本分片，真正的 `arguments` 在 `toolcall_end` 的 `toolCall` 上给出，`partial` 中在结束前保持 `{}`。
 - 测试通过遍历流收集事件（`collect` 辅助）与 `await stream.result()` 断言终态；后续 M2 的 `streamAssistantResponse` 正是按上述事件顺序把它们转成 `AgentEvent`。
 
-## 四、与原实现的差异（必须显式了解）
+## 五、与原实现的差异（必须显式了解）
 
 1. **只实现 `pi-ai` 的核心子集**：没有模型目录、`Models` / `createProvider`、鉴权与凭据存储、多厂商适配器、图片生成、分类器、`pi-models` 等。
 2. **没有真实 provider 适配**：原仓库的 `api/openai-completions.ts`（fetch / SDK 请求、SSE 消费、wire 消息转换、finish_reason 映射、usage 读取）本阶段不实现；本阶段唯一的模型实现是 `faux`。适配器连同 SSE 解码、工具参数文本解析一起在 M3 第 8 步补回。
@@ -197,12 +246,12 @@ abort() = createAbortedMessage(partial) → push({type:"error", reason:"aborted"
 15. **测试夹具自建**：`makeAssistant` 内联在 `event-stream.test.ts` 里，没有 mock fetch / SSE 响应体夹具（对应的适配器测试推迟到 M3）。
 16. **没有离线演示 CLI**：原仓库 `packages/ai/src/cli.ts` 是 provider OAuth 登录 CLI（依赖鉴权与 provider 注册表），与 M1 核心链路无关，本阶段不移植；上一版自写的假模型事件流演示脚本已删除。
 
-## 五、验收结果
+## 六、验收结果
 
 - `npm run check`：`tsc --noEmit` 0 错误；vitest 2 个测试文件 15 个用例全部通过（event-stream 9、faux 6）。
 - 不涉及网络与真实模型调用。
 
-## 六、交给 M2（最小 Agent Loop）的接口说明
+## 七、交给 M2（最小 Agent Loop）的接口说明
 
 - 循环使用 `StreamFunction`：`streamFn(model, context, options) => AssistantMessageEventStream`；`options` 目前只有 `{ signal? }`。
 - 终态只有两种：`done`（`stopReason` 为 `stop | length | toolUse`）或 `error`（`stopReason` 为 `error | aborted`）；`result()` 与终态事件里的消息是同一个对象。

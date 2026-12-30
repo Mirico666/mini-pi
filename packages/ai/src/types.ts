@@ -228,6 +228,10 @@ export interface StreamOptions {
 	signal?: AbortSignal;
 	apiKey?: string;
 	maxTokens?: number;
+	/** provider 请求级最大重试次数（0/未设置表示不重试）。 */
+	maxRetries?: number;
+	/** provider 请求级单次等待上限（毫秒），默认 60 秒。 */
+	maxRetryDelayMs?: number;
 }
 
 /** streamSimple 与 stream 当前共用同一组选项。 */

@@ -1,25 +1,29 @@
 /**
- * 会话树与 JSONL 持久化（对应原仓库 `coding-agent/src/core/session-manager.ts` 的 M4 子集）。
+ * 会话树与 JSONL 持久化（对应原仓库 `coding-agent/src/core/session-manager.ts` 的 M4+M5 子集）。
  *
  * 核心设计（与原仓库一致）：
  * - 每条会话是一个 append-only 的 JSONL 文件：第一行是 header，后面每行是一个带
- *   `id` / `parentId` / `timestamp` 的 message entry，用 parentId 组成树；
+ *   `id` / `parentId` / `timestamp` 的 entry（message 或 compaction），用 parentId 组成树；
  * - `leafId` 指向当前分支的末端；append 在 leaf 下挂子节点并推进 leaf；
  * - 内存中维护 `byId` 索引；写文件时懒创建：只有出现 user/assistant 消息才落盘；
- * - `buildSessionContext()` 从 leaf 沿 parentId 回溯到根，只把路径上的 message 条目还原为模型消息。
+ * - `buildSessionContext()` 从 leaf 沿 parentId 回溯到根，按最新 compaction 裁剪后
+ *   还原为模型消息（摘要消息 + firstKeptEntryId 之后的尾部）。
  *
- * 当前只保留 CLI 主流程（create / open / continueRecent / appendMessage / buildSessionContext）
- * 实际用到的代码。推迟到 M6 的机制（原仓库有、当前 CLI 没有入口）：
+ * M5 新增：CompactionEntry / ContextEditEntry（仅省略语义）/ appendCompaction / appendContextEdit /
+ * getBranch / buildSessionProjection / getLatestCompactionEntry；buildContextEntries 变为 compaction 感知。
+ * buildSessionProjection 会把被 context_edit 指向的目标条目投影为空（恢复重试前丢弃失败尝试）。
+ *
+ * 推迟到 M6 的机制（原仓库有、当前 CLI 没有入口）：
  * - 非对话条目（usage / custom / label / session_info）及其读取方法；
  * - 树与分支操作（getTree / getChildren / getEntry / getLeafId / getHeader / branch / resetLeaf /
  *   createBranchedSession）；/tree /fork /clone 交互命令在 M6 6.5；
  * - 内存模式 inMemory()、按显式 id 建会话（NewSessionOptions、assertValidSessionId）；
- * - v1→v2→v3 旧格式迁移、compaction 感知的 buildContextEntries、session 列表（list/listAll/findById）；
+ * - v1→v2→v3 旧格式迁移、context_edit 的替换语义（replacement 内容改写）、session 列表（list/listAll/findById）；
  * - header 发现用 `readFileSync` 简化实现（原文用分块 readSync + 字节上限）。
  */
 
 import type { AgentMessage } from "@mini-pi/agent";
-import { uuidv7 } from "@mini-pi/ai";
+import { getCurrentSystemMessage, type SystemMessage, uuidv7 } from "@mini-pi/ai";
 import { randomUUID } from "node:crypto";
 import {
 	appendFileSync,
@@ -37,6 +41,7 @@ import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { getAgentDir } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { createCompactionSummaryMessage } from "./messages.ts";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -61,15 +66,53 @@ export interface SessionMessageEntry extends SessionEntryBase {
 	message: AgentMessage;
 }
 
-/** 当前阶段支持的会话条目（只有 message；非对话条目推迟到 M6）。 */
-export type SessionEntry = SessionMessageEntry;
+/** 压缩条目：summary 替代 firstKeptEntryId 之前的旧消息，第一次写入后即为 leaf 的子节点。 */
+export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+	type: "compaction";
+	summary: string;
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	/** 默认压缩记录读写过的文件列表，扩展可自定义结构。 */
+	details?: T;
+	/** 压缩边界处完整的 prompt 与工具状态，用于压缩后回放 system 消息。 */
+	systemMessage?: SystemMessage;
+}
+
+/**
+ * 上下文编辑条目：让目标条目在模型投影中不可见，或改写其内容。
+ * 当前只实现「省略」（replacement 恒为 null）：重试 / 溢出恢复前丢弃失败的 assistant 尝试及其工具结果。
+ * 原仓库的 replacement 内容替换推迟到 M6（没有调用方）。
+ */
+export interface ContextEditEntry extends SessionEntryBase {
+	type: "context_edit";
+	targetId: string;
+	/** 恒为 null：表示从上下文省略目标条目。字段保留是为了与原仓库 JSONL 形状兼容。 */
+	replacement: null;
+}
+
+/** 当前阶段支持的会话条目：消息、压缩与上下文省略（其余非对话条目推迟到 M6）。 */
+export type SessionEntry = SessionMessageEntry | CompactionEntry | ContextEditEntry;
 
 /** 文件中的一行：header 或普通 entry。 */
 export type FileEntry = SessionHeader | SessionEntry;
 
-/** buildSessionContext() 的结果：从根到 leaf 路径上还原出的模型消息。 */
+/** 投影后的单条会话条目：源条目 + 它对模型可见的消息（压缩/状态条目可能为空）。 */
+export interface ProjectedSessionEntry {
+	sourceEntry: SessionEntry;
+	messages: AgentMessage[];
+}
+
+/** 从 leaf 路径投影出的模型上下文：上下文消息 + 会话最后使用的模型。 */
+export interface SessionProjection {
+	entries: ProjectedSessionEntry[];
+	messages: AgentMessage[];
+	model: { provider: string; modelId: string } | null;
+}
+
+/** buildSessionContext() 的结果：从根到 leaf 路径上还原出的模型消息与最近模型。 */
 export interface SessionContext {
 	messages: AgentMessage[];
+	model: { provider: string; modelId: string } | null;
 }
 
 function createSessionId(): string {
@@ -270,23 +313,128 @@ function buildSessionPath(
 	return path;
 }
 
-/** 把选中的单条会话条目投影为模型消息（当前阶段只有 message 条目）。 */
+/** 取路径上最后一个 compaction 条目（用于判断某条 assistant 响应是否早于最近一次压缩）。 */
+export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.type === "compaction") return entry;
+	}
+	return null;
+}
+
+/** 从路径上的 assistant 消息还原最后使用的模型（thinkingLevel 随 thinking 支持一起推迟）。 */
+function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "model"> {
+	let model: SessionContext["model"] = null;
+	for (const entry of path) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			model = { provider: entry.message.provider, modelId: entry.message.model };
+		}
+	}
+	return { model };
+}
+
+/** 把选中的单条会话条目投影为模型消息：message 原样投影，compaction 投影为 system 回放 + 摘要消息。 */
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
-	return [entry.message];
+	if (entry.type === "message") {
+		const message = entry.message;
+		// 会话文件按 JSON 直接解析，旧版或手工编辑的文件可能带 null/缺失 content；在此兜底。
+		if (message.role === "system" && message.content == null) return [{ ...message, content: "" }];
+		if (
+			(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
+			message.content == null
+		) {
+			return [{ ...message, content: [] }];
+		}
+		return [message];
+	}
+	if (entry.type === "compaction") {
+		const summary = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		return entry.systemMessage ? [entry.systemMessage, summary] : [summary];
+	}
+	// context_edit 只修改目标条目的投影，自身不产生消息。
+	return [];
 }
 
 /**
- * 通过树遍历从条目构建会话上下文。
- * 如果提供了 leafId，则从该条目向上回溯到根。
- * 当前阶段没有 compaction 条目，因此直接投影路径上的消息；M5 再补 compaction 裁剪。
+ * 构建 compaction 感知的当前条目列表。
+ *
+ * 沿 leaf 路径回溯：若路径上有 compaction 条目，最新一次 compaction 自身排在最前，
+ * 随后是 firstKeptEntryId 开始的保留条目（跳过保留区间里的旧 system 消息，它们由
+ * compaction.systemMessage 回放）以及 compaction 之后的所有条目；被摘要的旧条目被省略。
  */
+function buildContextEntries(
+	entries: SessionEntry[],
+	leafId?: string | null,
+	byId?: Map<string, SessionEntry>,
+): SessionEntry[] {
+	const path = buildSessionPath(entries, leafId, byId);
+	let compaction: CompactionEntry | null = null;
+
+	for (const entry of path) {
+		if (entry.type === "compaction") {
+			compaction = entry;
+		}
+	}
+
+	if (!compaction) return path;
+
+	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
+	if (compactionIdx < 0) return path;
+
+	const contextEntries: SessionEntry[] = [compaction];
+	let foundFirstKept = false;
+	for (let i = 0; i < compactionIdx; i++) {
+		const entry = path[i]!;
+		if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
+		if (foundFirstKept && !(entry.type === "message" && entry.message.role === "system")) {
+			contextEntries.push(entry);
+		}
+	}
+	for (let i = compactionIdx + 1; i < path.length; i++) {
+		contextEntries.push(path[i]!);
+	}
+	return contextEntries;
+}
+
+/** 构建保留来源信息的、compaction 感知的模型上下文投影。 */
+export function buildSessionProjection(
+	entries: SessionEntry[],
+	leafId?: string | null,
+	byId?: Map<string, SessionEntry>,
+): SessionProjection {
+	const path = buildSessionPath(entries, leafId, byId);
+	const { model } = getSessionContextSettings(path);
+	const contextEntries = buildContextEntries(entries, leafId, byId);
+	// 上下文内所有 context_edit 的目标条目都不再投影（跨多次省略以最后一次为准，全部视为省略）。
+	const omittedIds = new Set<string>();
+	for (const entry of contextEntries) {
+		if (entry.type === "context_edit") omittedIds.add(entry.targetId);
+	}
+	const projectedEntries = contextEntries.map((sourceEntry, index): ProjectedSessionEntry => ({
+		sourceEntry,
+		// 保留区间里可能包含更早的 compaction 原始条目，但它已被最新 compaction 取代，不重复产出摘要。
+		messages:
+			sourceEntry.type === "compaction" && index > 0
+				? []
+				: omittedIds.has(sourceEntry.id)
+					? []
+					: sessionEntryToContextMessages(sourceEntry),
+	}));
+	return {
+		entries: projectedEntries,
+		messages: projectedEntries.flatMap((entry) => entry.messages),
+		model,
+	};
+}
+
+/** 从 canonical 投影构建会话上下文（即发给 LLM 的消息与恢复出的模型）。 */
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionContext {
-	const path = buildSessionPath(entries, leafId, byId);
-	return { messages: path.flatMap(sessionEntryToContextMessages) };
+	const { messages, model } = buildSessionProjection(entries, leafId, byId);
+	return { messages, model };
 }
 
 /**
@@ -486,9 +634,57 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/**
+	 * 把压缩摘要作为当前叶节点的子节点追加，然后推进叶节点。返回条目 id。
+	 * `systemMessage` 捕获压缩边界处完整的 prompt 与工具状态，重建上下文时回放在摘要之前。
+	 */
+	appendCompaction<T = unknown>(summary: string, firstKeptEntryId: string, tokensBefore: number, details?: T): string {
+		const timestamp = new Date().toISOString();
+		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
+		const id = generateId(this.byId);
+		const entry: CompactionEntry<T> = {
+			type: "compaction",
+			id,
+			parentId: this.leafId,
+			timestamp,
+			summary,
+			firstKeptEntryId,
+			tokensBefore,
+			...(details !== undefined ? { details } : {}),
+			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
+		};
+		this._appendEntry(entry);
+		return entry.id;
+	}
+
+	/** 追加一条上下文省略条目（省略目标条目在模型上下文中的投影），推进叶节点并返回条目 id。 */
+	appendContextEdit(targetId: string): string {
+		const entry: ContextEditEntry = {
+			type: "context_edit",
+			id: generateId(this.byId),
+			parentId: this.leafId,
+			timestamp: new Date().toISOString(),
+			targetId,
+			replacement: null,
+		};
+		this._appendEntry(entry);
+		return entry.id;
+	}
+
 	/** 从当前叶节点路径构建会话上下文（即发给 LLM 的内容）。 */
 	buildSessionContext(): SessionContext {
-		return buildSessionContext(this.getEntries(), this.leafId, this.byId);
+		const { messages, model } = this.buildSessionProjection();
+		return { messages, model };
+	}
+
+	/** 基于当前叶节点路径构建保留来源信息的、compaction 感知的投影。 */
+	buildSessionProjection(): SessionProjection {
+		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+	}
+
+	/** 当前叶节点从根到叶的条目路径（压缩/省略前的原始条目序列）。 */
+	getBranch(): SessionEntry[] {
+		return buildSessionPath(this.getEntries(), this.leafId, this.byId);
 	}
 
 	/**

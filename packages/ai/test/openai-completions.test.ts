@@ -251,6 +251,28 @@ describe("OpenAI 兼容适配器（步骤 3.8）", () => {
 		expect(final.stopReason).toBe("aborted");
 	});
 
+	it("HTTP 500 + maxRetries 时按 Retry-After 重试后成功，401 不重试", async () => {
+		const okChunk = sseEvent({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] });
+		const retryFetch = vi
+			.fn()
+			.mockResolvedValueOnce(new Response("server down", { status: 500, headers: { "retry-after-ms": "1" } }))
+			.mockResolvedValueOnce(sseResponse([okChunk, sseEvent("[DONE]")]));
+		vi.stubGlobal("fetch", retryFetch);
+		const response = stream(model, context(), { apiKey: "k", maxRetries: 1 });
+		const final = await response.result();
+		expect(final.stopReason).toBe("stop");
+		expect(final.content).toEqual([{ type: "text", text: "ok" }]);
+		expect(retryFetch).toHaveBeenCalledTimes(2);
+
+		const unauthorizedFetch = vi.fn(async () => new Response("nope", { status: 401 }));
+		vi.stubGlobal("fetch", unauthorizedFetch);
+		const denied = stream(model, context(), { apiKey: "k", maxRetries: 3 });
+		const deniedFinal = await denied.result();
+		expect(deniedFinal.stopReason).toBe("error");
+		expect(deniedFinal.errorMessage).toContain("HTTP 401");
+		expect(unauthorizedFetch).toHaveBeenCalledTimes(1);
+	});
+
 	it("assistant toolCall 与 toolResult 的请求消息转换", async () => {
 		const fetchMock = vi.fn(async () => sseResponse([sseEvent("[DONE]")]));
 		vi.stubGlobal("fetch", fetchMock);

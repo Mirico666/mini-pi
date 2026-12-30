@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Agent } from "@mini-pi/agent";
+import { Agent, type AgentMessage } from "@mini-pi/agent";
 import {
 	type AssistantMessage,
 	createFauxCore,
@@ -25,6 +25,7 @@ import {
 import { resolvePath } from "../src/utils/paths.ts";
 import {
 	buildSessionContext,
+	buildSessionProjection,
 	findMostRecentSession,
 	loadEntriesFromFile,
 	SessionManager,
@@ -77,12 +78,11 @@ function msgEntry(id: string, parentId: string | null, message: UserMessage | As
 	return { type: "message", id, parentId, timestamp: "2025-01-01T00:00:00Z", message };
 }
 
-function textOf(message: { content: unknown }): string {
+function textOf(message: AgentMessage): string {
+	if (message.role === "compactionSummary") return message.summary;
 	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
 	return message.content
-		.filter((block): block is { type: "text"; text: string } => block?.type === "text")
-		.map((block) => block.text)
+		.flatMap((block) => (block.type === "text" ? [block.text] : []))
 		.join("");
 }
 
@@ -396,7 +396,7 @@ describe("JSONL 持久化、resume 与 continue（4.2 / 4.6 / 4.8）", () => {
 		});
 		await agent1.prompt("q1");
 		const file = onlySessionFile(sessionsDir);
-		expect(session1.getEntries().map((e) => e.message.role)).toEqual(["system", "user", "assistant"]);
+		expect(session1.getEntries().map((e) => (e.type === "message" ? e.message.role : e.type))).toEqual(["system", "user", "assistant"]);
 
 		// 第二轮：模拟新进程 --resume，用会话上下文重建 Agent 并继续 prompt
 		const session2 = SessionManager.open(file, sessionsDir);
@@ -413,7 +413,7 @@ describe("JSONL 持久化、resume 与 continue（4.2 / 4.6 / 4.8）", () => {
 		});
 		await agent2.prompt("q2");
 
-		expect(session2.getEntries().map((e) => e.message.role)).toEqual([
+		expect(session2.getEntries().map((e) => (e.type === "message" ? e.message.role : e.type))).toEqual([
 			"system",
 			"user",
 			"assistant",
@@ -425,5 +425,156 @@ describe("JSONL 持久化、resume 与 continue（4.2 / 4.6 / 4.8）", () => {
 		// 第三次打开仍是相同上下文
 		const session3 = SessionManager.open(file, sessionsDir);
 		expect(session3.buildSessionContext().messages.map(textOf)).toEqual(["sys", "q1", "a1", "q2", "a2"]);
+	});
+});
+
+
+describe("M5 压缩条目与上下文省略（5.4 / 5.5）", () => {
+	it("appendCompaction 写入摘要与当前 system 回放，上下文重建为摘要 + 保留尾部，落盘后可恢复", () => {
+		const root = makeTempDir("mini-pi-session-compaction-");
+		const projectDir = join(root, "project");
+		const sessionsDir = join(root, "sessions");
+		const session = SessionManager.create(projectDir, sessionsDir);
+
+		const system1: SystemMessage = {
+			role: "system",
+			content: "base prompt",
+			sections: { preamble: "P" },
+			timestamp: 1,
+		};
+		const system2: SystemMessage = { role: "system", content: "", sections: { rules: "R" }, timestamp: 2 };
+		session.appendMessage(system1);
+		session.appendMessage(userMsg("u1"));
+		session.appendMessage(assistantMsg("a1"));
+		const u2Id = session.appendMessage(userMsg("u2"));
+		session.appendMessage(system2);
+		const a2Id = session.appendMessage(assistantMsg("a2"));
+
+		const compactionId = session.appendCompaction("SUMMARY", u2Id, 500, {
+			readFiles: ["read.ts"],
+			modifiedFiles: ["edit.ts"],
+		});
+		const compaction = session.getEntries().find((entry) => entry.id === compactionId);
+		expect(compaction).toMatchObject({
+			type: "compaction",
+			parentId: a2Id,
+			summary: "SUMMARY",
+			firstKeptEntryId: u2Id,
+			tokensBefore: 500,
+			details: { readFiles: ["read.ts"], modifiedFiles: ["edit.ts"] },
+		});
+		if (compaction?.type !== "compaction") throw new Error("expected compaction entry");
+		// 压缩边界处折叠出的完整 system 消息：content + 两个增量 section
+		expect(compaction.systemMessage).toMatchObject({
+			role: "system",
+			content: "base prompt",
+			sections: { preamble: "P", rules: "R" },
+		});
+		expect(compaction.systemMessage?.timestamp).toBe(new Date(compaction.timestamp).getTime());
+
+		// 压缩后的新消息挂在 compaction 叶节点下
+		session.appendMessage(userMsg("u3"));
+
+		const context = session.buildSessionContext();
+		expect(context.messages.map((message) => message.role)).toEqual([
+			"system",
+			"compactionSummary",
+			"user",
+			"assistant",
+			"user",
+		]);
+		expect(context.messages.map(textOf)).toEqual(["base prompt", "SUMMARY", "u2", "a2", "u3"]);
+		// 保留区间里的旧 system 增量被跳过，只由 compaction.systemMessage 回放一条
+		const systemMessages = context.messages.filter((message) => message.role === "system");
+		expect(systemMessages).toHaveLength(1);
+		expect(systemMessages[0]?.role === "system" ? systemMessages[0].sections : undefined).toEqual({
+			preamble: "P",
+			rules: "R",
+		});
+		expect(context.model).toEqual({ provider: "mock", modelId: "mock" });
+
+		// 落盘后重新打开，压缩条目与重建上下文完全一致
+		const file = onlySessionFile(sessionsDir);
+		const lines = readJsonl(file);
+		expect(lines.at(-2)).toMatchObject({ type: "compaction", summary: "SUMMARY", firstKeptEntryId: u2Id });
+		const reopened = SessionManager.open(file, sessionsDir);
+		expect(reopened.getEntries()).toEqual(session.getEntries());
+		expect(reopened.buildSessionContext()).toEqual(context);
+	});
+
+	it("保留区间里的旧 compaction 条目投影为空，只有最新摘要生效", () => {
+		const system: SystemMessage = { role: "system", content: "sys", timestamp: 1 };
+		const entries: SessionEntry[] = [
+			{ type: "message", id: "s", parentId: null, timestamp: "2025-01-01T00:00:00Z", message: system },
+			msgEntry("u1", "s", userMsg("u1")),
+			msgEntry("a1", "u1", assistantMsg("a1")),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "a1",
+				timestamp: "2025-01-01T00:00:10Z",
+				summary: "S1",
+				firstKeptEntryId: "u1",
+				tokensBefore: 100,
+			},
+			msgEntry("u2", "c1", userMsg("u2")),
+			msgEntry("a2", "u2", assistantMsg("a2")),
+			{
+				type: "compaction",
+				id: "c2",
+				parentId: "a2",
+				timestamp: "2025-01-01T00:00:20Z",
+				summary: "S2",
+				firstKeptEntryId: "u1",
+				tokensBefore: 200,
+				systemMessage: { ...system, timestamp: 1 },
+			},
+		];
+
+		const projection = buildSessionProjection(entries);
+		expect(projection.messages.map((message) => message.role)).toEqual([
+			"system",
+			"compactionSummary",
+			"user",
+			"assistant",
+			"user",
+			"assistant",
+		]);
+		expect(projection.messages.map(textOf)).toEqual(["sys", "S2", "u1", "a1", "u2", "a2"]);
+		const oldCompaction = projection.entries.find((entry) => entry.sourceEntry.id === "c1");
+		expect(oldCompaction?.messages).toEqual([]);
+	});
+
+	it("appendContextEdit 省略目标条目并落盘；重新打开后省略仍生效且可继续追加", () => {
+		const root = makeTempDir("mini-pi-session-edit-");
+		const sessionsDir = join(root, "sessions");
+		const session = SessionManager.create(join(root, "project"), sessionsDir);
+
+		session.appendMessage({ role: "system", content: "sys", timestamp: 0 });
+		session.appendMessage(userMsg("hello"));
+		session.appendMessage(assistantMsg("ok"));
+		const failedId = session.appendMessage(assistantMsg("failed attempt"));
+		const editId = session.appendContextEdit(failedId);
+		expect(session.getEntries().at(-1)).toMatchObject({
+			type: "context_edit",
+			id: editId,
+			targetId: failedId,
+			replacement: null,
+		});
+		expect(session.getBranch().at(-1)?.id).toBe(editId);
+		expect(session.buildSessionContext().messages.map(textOf)).toEqual(["sys", "hello", "ok"]);
+
+		const file = onlySessionFile(sessionsDir);
+		expect(readJsonl(file).at(-1)).toMatchObject({
+			type: "context_edit",
+			id: editId,
+			targetId: failedId,
+			replacement: null,
+		});
+		const reopened = SessionManager.open(file, sessionsDir);
+		expect(reopened.buildSessionContext().messages.map(textOf)).toEqual(["sys", "hello", "ok"]);
+
+		reopened.appendMessage(userMsg("next"));
+		expect(reopened.buildSessionContext().messages.map(textOf)).toEqual(["sys", "hello", "ok", "next"]);
 	});
 });

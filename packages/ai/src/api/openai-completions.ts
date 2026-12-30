@@ -40,6 +40,7 @@ import type {
 } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { parseToolCallArguments } from "../utils/json-parse.ts";
+import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { SseDecoder, type ServerSentEvent } from "../utils/sse.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { contentText, getSystemMessageText } from "../utils/text.ts";
@@ -70,6 +71,22 @@ const EMPTY_USAGE: Usage = {
 	totalTokens: 0,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+
+/**
+ * fetch 层统一抛出的请求错误：带上 status / headers，供 retryProviderRequest 判断是否可重试。
+ * 网络失败没有 status（undefined），会被视为可重试的传输错误。
+ */
+class ProviderRequestError extends Error {
+	status: number | undefined;
+	headers: Headers | undefined;
+
+	constructor(message: string, status?: number, headers?: Headers) {
+		super(message);
+		this.name = "ProviderRequestError";
+		this.status = status;
+		this.headers = headers;
+	}
+}
 
 /** 把内部工具声明转换成 Chat Completions 的 `tools[].function` 形状。 */
 function convertTools(tools: Tool[]): Array<Record<string, unknown>> {
@@ -277,16 +294,38 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				"Content-Type": "application/json",
 				Authorization: `Bearer ${apiKey}`,
 			};
-			const response = await fetch(`${baseUrl}/chat/completions`, {
-				method: "POST",
-				headers,
-				body: JSON.stringify(params),
-				signal: options?.signal,
-			});
-			if (!response.ok) {
-				const bodyText = await response.text().catch(() => "");
-				throw new Error(`HTTP ${response.status}${bodyText ? `: ${bodyText.slice(0, 4000)}` : ""}`);
-			}
+			// 网络失败与 429/5xx 交给 retryProviderRequest 按状态码与 Retry-After 退避重试；
+			// 401/403/400 等确定性错误不重试。
+			const response = await retryProviderRequest(
+				async () => {
+					let res: Response;
+					try {
+						res = await fetch(`${baseUrl}/chat/completions`, {
+							method: "POST",
+							headers,
+							body: JSON.stringify(params),
+							signal: options?.signal,
+						});
+					} catch (error) {
+						if (error instanceof Error && error.name === "AbortError") throw error;
+						throw new ProviderRequestError(error instanceof Error ? error.message : String(error));
+					}
+					if (!res.ok) {
+						const bodyText = await res.text().catch(() => "");
+						throw new ProviderRequestError(
+							`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 4000)}` : ""}`,
+							res.status,
+							res.headers,
+						);
+					}
+					return res;
+				},
+				{
+					maxRetries: options?.maxRetries,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
+					signal: options?.signal,
+				},
+			);
 
 			stream.push({ type: "start", partial: output });
 

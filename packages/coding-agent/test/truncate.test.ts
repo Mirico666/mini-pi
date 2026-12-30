@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatSize, truncateHead, truncateTail } from "../src/core/tools/truncate.ts";
+import { formatSize, sliceHead, truncateHead, truncateTail } from "../src/core/tools/truncate.ts";
 
 describe("truncate（步骤 3.2）", () => {
 	it("truncateHead：按行保留头部并报告 truncatedBy=lines", () => {
@@ -51,5 +51,15 @@ describe("truncate（步骤 3.2）", () => {
 	it("formatSize", () => {
 		expect(formatSize(512)).toBe("512B");
 		expect(formatSize(2048)).toBe("2.0KB");
+	});
+
+	it("sliceHead 按 UTF-16 码元截断且不拆开代理对", () => {
+		const text = "ab😀cd";
+		expect(sliceHead(text, 2)).toBe("ab");
+		// 切在 emoji 中间时宁可少保留一个码元，也不返回孤立的高位代理
+		expect(sliceHead(text, 3)).toBe("ab");
+		expect(sliceHead(text, 4)).toBe("ab😀");
+		expect(sliceHead(text, 10)).toBe(text);
+		expect(sliceHead(text, 0)).toBe("");
 	});
 });

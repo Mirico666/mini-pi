@@ -20,7 +20,8 @@ describe("bash 工具（步骤 3.6）", () => {
 	});
 
 	afterEach(async () => {
-		await rm(dir, { recursive: true, force: true });
+		// Windows 上被杀的子进程释放工作目录句柄略有延迟，rm 需重试 EBUSY。
+		await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
 	it("在指定 cwd 执行命令并返回 stdout", async () => {

@@ -5,9 +5,9 @@
  * 累积工具声明的初始 system 消息、运行生命周期与订阅者等待，并为低层 runAgentLoop
  * 组装循环配置。
  *
- * 推迟到后续阶段（原仓库此处有，但当前 2.1–2.8 用不到）：
+ * 推迟到后续阶段（原仓库此处有，但当前用不到）：
  * - steering / followUp 队列、steeringMode / followUpMode、clearQueue 等（M6 队列语义）；
- * - continue() / reset() / waitForIdle() 与 agentLoopContinue；
+ * - reset() / waitForIdle()；
  * - finishTurn / prepareRequest / prepareNextTurn、identity、thinkingLevel、sessionId 等透传；
  * - 图片输入；默认 streamFn 全局注册（当前由调用方显式传入 streamFn）。
  */
@@ -20,7 +20,7 @@ import {
 	type TextContent,
 	toToolDeclaration,
 } from "@mini-pi/ai";
-import { runAgentLoop } from "./agent-loop.ts";
+import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import type {
 	AfterToolCallContext,
 	AfterToolCallResult,
@@ -205,6 +205,23 @@ export class Agent {
 		await this.runPromptMessages(messages);
 	}
 
+	/** 从当前 transcript 继续一轮（重试/恢复用）；最后一条消息必须是 user 或 toolResult。 */
+	async continue(): Promise<void> {
+		if (this.activeRun) {
+			throw new Error("Agent is already processing. Wait for completion before continuing.");
+		}
+
+		const lastMessage = this._state.messages[this._state.messages.length - 1];
+		if (!lastMessage || this._state.messages.every((message) => message.role === "system")) {
+			throw new Error("No messages to continue from");
+		}
+		if (lastMessage.role === "assistant") {
+			throw new Error("Cannot continue from message role: assistant");
+		}
+
+		await this.runContinuation();
+	}
+
 	private normalizePromptInput(input: string | AgentMessage | AgentMessage[]): AgentMessage[] {
 		if (Array.isArray(input)) {
 			return input;
@@ -222,6 +239,18 @@ export class Agent {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoop(
 				messages,
+				this.createContextSnapshot(),
+				this.createLoopConfig(),
+				(event) => this.processEvents(event),
+				signal,
+				this.streamFunction,
+			);
+		});
+	}
+
+	private async runContinuation(): Promise<void> {
+		await this.runWithLifecycle(async (signal) => {
+			await runAgentLoopContinue(
 				this.createContextSnapshot(),
 				this.createLoopConfig(),
 				(event) => this.processEvents(event),

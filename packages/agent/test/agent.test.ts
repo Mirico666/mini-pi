@@ -279,6 +279,24 @@ describe("Agent（步骤 2.8）", () => {
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
+	it("continue 从当前 transcript 续跑一轮；最后一条是 assistant 或上下文为空时拒绝", async () => {
+		const emptyAgent = new Agent({ streamFn: unusedStreamFn });
+		await expect(emptyAgent.continue()).rejects.toThrow("No messages to continue from");
+
+		const seeded = new Agent({
+			initialState: { messages: [createUserMessage("seeded")] },
+			streamFn: fauxStream([fauxAssistantMessage("continued")]).streamSimple,
+		});
+		await seeded.continue();
+		expect(seeded.state.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+
+		const afterAssistant = new Agent({
+			initialState: { messages: [createUserMessage("hello"), createAssistantMessage([{ type: "text", text: "hi" }])] },
+			streamFn: unusedStreamFn,
+		});
+		await expect(afterAssistant.continue()).rejects.toThrow("Cannot continue from message role: assistant");
+	});
+
 	it("convertToLlm 透传：Agent 默认过滤非标准消息，自定义 convertToLlm 优先", async () => {
 		const seen: Message[][] = [];
 		const agent = new Agent({
@@ -305,9 +323,11 @@ describe("Agent（步骤 2.8）", () => {
 				});
 				return stream;
 			},
-			convertToLlm: (messages: AgentMessage[]) => messages.slice(-1),
+			convertToLlm: (messages: AgentMessage[]) =>
+				messages.filter((message): message is Message => message.role === "user"),
 		});
 		await custom.prompt("only me");
 		expect(seen[1]?.map((message) => message.role)).toEqual(["user"]);
 	});
 });
+

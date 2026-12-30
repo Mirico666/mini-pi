@@ -54,6 +54,26 @@ function splitLinesForCounting(content: string): string[] {
 	return lines;
 }
 
+/**
+ * 返回文本的前 `maxUnits` 个 UTF-16 码元，且不拆开代理对（emoji 等增补字符）。
+ * 压缩摘要序列化时用它截断过长的工具结果。
+ */
+export function sliceHead(text: string, maxUnits: number): string {
+	const end = Math.max(0, maxUnits);
+	// 切点前是高位代理且切点处是低位代理时，会把一个完整字符切成非法 UTF-16；宁可少保留一个码元。
+	return isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))
+		? text.slice(0, end - 1)
+		: text.slice(0, end);
+}
+
+function isHighSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
+
 function isBlankLine(line: string): boolean {
 	return line.trim().length === 0;
 }

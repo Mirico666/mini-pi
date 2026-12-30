@@ -145,13 +145,23 @@
 
 ## M5 上下文工程（8 步）
 
+> 实现说明：只保留 5.1–5.6、5.8 验收跑通必需的代码（5.7 分支摘要推迟到 M6 6.5，文件追踪随 5.4 已实现）。
+> `packages/ai` 新增 `utils/{retry,overflow,provider-retry}.ts`（错误分类 / 溢出识别 / fetch 层重试），
+> `openai-completions.ts` 接入 `retryProviderRequest`；`packages/agent` 补回 `runAgentLoopContinue` 与
+> `Agent.continue()`；`coding-agent` 新增 `core/messages.ts`（`convertToLlm`）、`core/compaction/{utils,compaction}.ts`
+> （切点、token 估算、摘要生成、文件追踪）与 `core/agent-session.ts`（会话循环：持久化 / 重试 / 溢出恢复 /
+> 阈值与手动压缩）；`session-manager.ts` 补回 `CompactionEntry`、`ContextEditEntry`（仅省略语义）、
+> `buildSessionProjection` 与 compaction 感知的 `buildSessionContext`；`cli.ts` 改用 `AgentSession` 并新增
+> `--compact`。收窄掉的机制（扩展钩子、steering / followUp 队列、`_failedResponse`、`context_edit` 替换语义、
+> `branch_summary`、`settings.json` 读取、`prepareNextTurn` 轮内检查等）与逐条差异见 `docs/stage-05-context.md`。
+
 - 5.1 `convertToLlm` 纯函数（AgentMessage → 模型 Message）+ 过滤规则。
 - 5.2 错误分类与退避重试（429/5xx/网络；429 读 Retry-After；auth 不重试；abort 可中断）。
 - 5.3 上下文溢出识别与「length 截断」区分。
 - 5.4 手动压缩 `/compact`：切点规则（不拆 user 回合）→ 摘要提示 → 写 `compaction` 条目（补回 `CompactionEntry` / `appendCompaction` / compaction-aware `buildContextEntries`）。
 - 5.5 重建上下文：摘要 + `firstKeptEntryId` 之后的尾部消息（补 `buildSessionProjection` 与 `SessionContext.thinkingLevel/model`）。
 - 5.6 自动压缩：接近阈值触发；溢出后先压缩再重试；压缩失败回退且防死循环。
-- 5.7（可选）分支摘要与文件追踪。
+- 5.7（可选）分支摘要与文件追踪——**分支摘要推迟到 M6 6.5**；文件追踪（`readFiles` / `modifiedFiles`）已在 5.4 实现。
 - 5.8 阶段文档 `docs/stage-05-context.md`。
 
 ## M6 韧性、交互与扩展（9 步）
@@ -159,8 +169,8 @@
 - 6.1 队列语义：在 `packages/agent` 补回 M2 裁剪掉的 `steer` / `followUp` 队列（`PendingMessageQueue`、`steeringMode` / `followUpMode` 的 `all` 与 `one-at-a-time`），并在 AgentSession 接入。
 - 6.2 运行中继续输入：自动入队、`clearQueue`、`waitForIdle`。
 - 6.3 abort 一致性：流式/工具/压缩中中断，历史仍是合法消息序列（流式/工具/未执行调用已覆盖，补压缩中断）。
-- 6.4 turn 钩子：补回 M2 裁剪掉的 `prepareRequest` / `prepareNextTurn` / `finishTurn` / `terminate`：`turn_end` 可提前结束、`prepareNextTurn` 可换模型。
-- 6.5 最小交互 CLI：readline 输入、Ctrl+C 中断、`/exit`、`/tree`、`/fork`、`/clone`、`--resume` 无参 session 选择器；同时补回 M4 推迟的非对话条目（usage/custom/label/session_info）、树与分支底层 API（`getTree` / `branch` / `resetLeaf` / `createBranchedSession` / `inMemory`）以及 M3 推迟的 `ls` / `find` / `grep` 工具与 `tools-manager.ts`。
+- 6.4 turn 钩子：补回 M2 裁剪掉的 `prepareRequest` / `prepareNextTurn` / `finishTurn` / `terminate`：`turn_end` 可提前结束、`prepareNextTurn` 可换模型；同时补回 M5 推迟的 `prepareNextTurn` 轮内阈值压缩检查。
+- 6.5 最小交互 CLI：readline 输入、Ctrl+C 中断、`/exit`、`/compact`、`/tree`、`/fork`、`/clone`、`--resume` 无参 session 选择器；同时补回 M4 推迟的非对话条目（usage/custom/label/session_info）、树与分支底层 API（`getTree` / `branch` / `resetLeaf` / `createBranchedSession` / `inMemory`）、M3 推迟的 `ls` / `find` / `grep` 工具与 `tools-manager.ts`，以及 M5 5.7 推迟的分支摘要（`branch_summary` 条目 / `branchWithSummary` / `BRANCH_SUMMARY_PROMPT`）与 `context_edit` 的替换语义。
 - 6.6 扩展宿主：加载本地扩展模块、`pi.on`、`registerTool`、`registerCommand`、错误隔离与 dispose（按需补回 M2/M3 裁剪掉的 `ExtensionContext`、`prepareArguments`、`outputSchema`/`structuredContent`）。
 - 6.7 事件闭环：`input → context → before_provider_request → tool_call → tool_result → session_before_compact → agent_settled`。
 - 6.8 资源：斜杠命令、prompt templates、skills 渐进披露（`/skill:name`）、可信项目资源。
@@ -177,3 +187,4 @@
 - [x] M2 2.1–2.9（见 `docs/stage-02-agent-loop.md`）
 - [x] M3 3.1–3.11（见 `docs/stage-03-coding-agent.md`）
 - [x] M4 4.1–4.9（见 `docs/stage-04-session.md`）
+- [x] M5 5.1–5.6、5.8（见 `docs/stage-05-context.md`；5.7 分支摘要推迟到 M6 6.5，文件追踪已实现）

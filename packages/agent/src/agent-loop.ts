@@ -13,7 +13,6 @@
  * - 并行模式下工具按完成顺序发 tool_execution_end，但 toolResult 消息按 assistant 原顺序回填。
  *
  * 推迟到后续阶段（原仓库文件里有，但当前功能跑不到）：
- * - agentLoopContinue / runAgentLoopContinue（续跑入口）；
  * - steering / followUp、prepareRequest / prepareNextTurn / finishTurn、terminate 提前结束；
  * - runToolCall 独立调用、prepareArguments 兼容钩子、客户端身份归属透传。
  */
@@ -64,6 +63,37 @@ export async function runAgentLoop(
 		await emit({ type: "message_start", message });
 		await emit({ type: "message_end", message });
 	}
+
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
+	return newMessages;
+}
+
+/**
+ * 从当前上下文继续一轮，不添加新的 prompt 消息（重试 / 溢出恢复用）。
+ *
+ * 约定：最后一条消息必须能经 convertToLlm 转成 user 或 toolResult，
+ * 否则 provider 会拒绝请求；这里只校验不能从 assistant/system 空上下文继续。
+ */
+export async function runAgentLoopContinue(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	signal: AbortSignal | undefined,
+	streamFn: StreamFn,
+): Promise<AgentMessage[]> {
+	if (context.messages.length === 0) {
+		throw new Error("Cannot continue: no messages in context");
+	}
+
+	if (context.messages[context.messages.length - 1]!.role === "assistant") {
+		throw new Error("Cannot continue from message role: assistant");
+	}
+
+	const newMessages: AgentMessage[] = [];
+	const currentContext: AgentContext = { ...context };
+
+	await emit({ type: "agent_start" });
+	await emit({ type: "turn_start" });
 
 	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
 	return newMessages;

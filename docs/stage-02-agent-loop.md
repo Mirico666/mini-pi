@@ -71,16 +71,65 @@
 | `setDefaultStreamFn` / `getDefaultStreamFn`（`stream-fn.ts`） | `packages/agent/src/stream-fn.ts` | M3 已完成替代：调用方显式传 `streamFn` | 减少隐式全局状态；所有调用方（CLI/测试）都显式传入 |
 | `proxy.ts` | `packages/agent/src/proxy.ts` | M7（服务端代理） | 不在核心链路且依赖 provider 基础设施 |
 
-## 二、文件与函数对照（仅 M2 新增 / 修改）
+## 二、功能触发入口与命令
+
+> M2 没有 CLI（`packages/coding-agent/src/cli.ts` 到 M3 才加入），入口是 `@mini-pi/agent` 的库 API 与
+> vitest 用例；全部行为可由 `faux` 假模型或自定义 `streamFn` 驱动，不需要网络。命令在仓库根目录执行。
+
+### 2.1 库入口速查
+
+| 功能点 | 触发入口 | 说明 |
+|---|---|---|
+| 启动一次运行（高层 `Agent`） | `const agent = new Agent({ initialState?, convertToLlm?, transformContext?, streamFn, getApiKey?, beforeToolCall?, afterToolCall?, toolExecution? })`；`agent.subscribe(listener)`；`await agent.prompt(input)` | `input` 可为字符串、单条 `AgentMessage` 或数组；同一时间只能跑一个 `prompt`（运行中再次调用抛 `Agent is already processing a prompt. Wait for completion.`）；`agent.state` 查看 `messages` / `tools` / `errorMessage` 等；`subscribe` 按订阅顺序逐个 await 事件监听器 |
+| 直接驱动循环（低层） | `runAgentLoop(prompts, context, config, emit, signal, streamFn)` | `context` 为 `AgentContext`（`{ messages, tools }`），`config` 为 `AgentLoopConfig`（`model`、`convertToLlm`、可选 `transformContext` / `getApiKey` / `toolExecution` / `beforeToolCall` / `afterToolCall`）；`emit(event)` 收集事件；现成用法见 `agent-loop.test.ts` 的 `runLoopToCompletion` |
+| 工具执行 | 模型响应含 `toolCall` 块时由 loop 自动进入 `executeToolCalls` → `prepareToolCall` → `executePreparedToolCall` → `finalizeExecutedToolCall` | 工具实现为 `AgentTool.execute(toolCallId, params, signal, onUpdate)`；`onUpdate(partial)` 触发 `tool_execution_update`；返回 `{ content, details?, isError? }`；无独立命令 |
+| 工具参数校验 | loop 在 `prepareToolCall` 内自动调 `validateToolArguments(tool, toolCall)`；也可在单测中直接调用 | 按 `tool.parameters`（pi-schema）编译并 `coerce: true`；校验失败 / `argumentsError` 转成错误 `toolResult`，不执行工具 |
+| 串行 / 并行执行 | `new Agent({ toolExecution: "sequential" })`（或 `AgentLoopConfig.toolExecution`），或单个工具设 `executionMode: "sequential"` | 默认并行：`tool_execution_end` 按完成顺序、`toolResult` 消息按源顺序；串行时逐个执行完再下一个 |
+| 工具前后钩子 | `new Agent({ beforeToolCall, afterToolCall })`（或 `AgentLoopConfig` 同名字段） | `beforeToolCall(context, signal)` 返回 `{ block: true, reason?: string }` 阻止执行并给出错误结果；`afterToolCall(context, signal)` 返回 `{ content?, details?, isError? }` 覆盖工具结果；hook 抛错也转成错误结果 |
+| 工具声明差异 | `declareToolChanges` 在每次 `runAgentLoop` 开头自动运行，无显式开关 | 比较 `getCurrentTools(messages)` 与 `context.tools` 的声明，把 `toolsAdded` / `toolsRemoved` 写入新的或末尾 pending system 消息；纯函数 `getToolStateChanges` / `declarationsEqual` 可单测（`transcript.test.ts`） |
+| 中止 | `agent.abort()`（高层）；低层把 `AbortController.signal` 传给 `runAgentLoop` | 工具收到 `signal.aborted` 后返回错误结果 `Operation aborted`，流返回 `aborted` 消息，循环以 `agent_end` 收束 |
+| 假模型驱动 | `const faux = createFauxCore()`；`faux.setResponses([...])`；把 `faux.stream` 作为 `streamFn` | 带工具的脚本：`fauxAssistantMessage([fauxToolCall("echo", { text: "hi" }, "c1")], { stopReason: "toolUse" })` 后接 `fauxAssistantMessage([fauxText("done")])` |
+
+最小调用示例：
+
+```ts
+import { Agent } from "@mini-pi/agent";
+import { createFauxCore, fauxAssistantMessage, fauxText } from "@mini-pi/ai";
+
+const faux = createFauxCore();
+faux.setResponses([fauxAssistantMessage([fauxText("hello")])]);
+
+const agent = new Agent({
+	initialState: { model: faux.getModel(), tools: [], messages: [] },
+	streamFn: faux.stream,
+});
+agent.subscribe((event) => console.log(event.type));
+await agent.prompt("hi");
+console.log(agent.state.messages.map((m) => m.role)); // ["user", "assistant"]（未传 systemPrompt/tools 时不生成 system 消息）
+```
+
+### 2.2 测试 / 验证命令
+
+| 目的 | 命令 |
+|---|---|
+| 类型检查 + 全量测试 | `npm run check` |
+| 只做类型检查 | `npm run typecheck` |
+| 只跑循环用例（2.1–2.7） | `npx vitest run packages/agent/test/agent-loop.test.ts` |
+| 只跑 `Agent` 状态包装用例（2.8） | `npx vitest run packages/agent/test/agent.test.ts` |
+| 只跑参数校验 / transcript 用例 | `npx vitest run packages/ai/test/validation.test.ts packages/ai/test/transcript.test.ts` |
+
+> 本阶段没有 CLI 命令；`Agent.continue()` / `runAgentLoopContinue` 在 M5 才补回，不属于 M2 入口。
+
+## 三、文件与函数对照（仅 M2 新增 / 修改）
 
 > 图例同阶段一。M1 已列过的文件与符号不再重复，这里只列 M2 新增文件、修改与删除。
 
-### 2.1 新增文件
+### 3.1 新增文件
 
 | 本工程文件 | 原项目对应 | 本工程符号 | 原项目对应 | 状态与差异 |
 |---|---|---|---|---|
 | `packages/agent/package.json` | 同名 | - | - | 重写：`@mini-pi/agent`，只留 workspace 依赖与 `@earendil-works/pi-schema@1.10.0` |
-| `packages/agent/src/types.ts` | 同名 | `StreamFn`、`ToolExecutionMode`、`AgentToolCall`、`BeforeToolCallResult`、`AfterToolCallResult`、`BeforeToolCallContext`、`AfterToolCallContext`、`AgentLoopConfig`、`CustomAgentMessages`、`AgentMessage`、`AgentState`、`AgentToolResult`、`AgentToolCallOutcome`、`AgentToolUpdateCallback`、`AgentToolParams`、`IsAny`、`AgentTool`、`AgentContext`、`AgentEvent` | 同名 | 同名，字段收窄（`AgentTool` 去 `prepareArguments`；`AgentLoopConfig` 只留 `model/convertToLlm/transformContext/getApiKey/toolExecution/beforeToolCall/afterToolCall`）；删除的符号见 2.3 |
+| `packages/agent/src/types.ts` | 同名 | `StreamFn`、`ToolExecutionMode`、`AgentToolCall`、`BeforeToolCallResult`、`AfterToolCallResult`、`BeforeToolCallContext`、`AfterToolCallContext`、`AgentLoopConfig`、`CustomAgentMessages`、`AgentMessage`、`AgentState`、`AgentToolResult`、`AgentToolCallOutcome`、`AgentToolUpdateCallback`、`AgentToolParams`、`IsAny`、`AgentTool`、`AgentContext`、`AgentEvent` | 同名 | 同名，字段收窄（`AgentTool` 去 `prepareArguments`；`AgentLoopConfig` 只留 `model/convertToLlm/transformContext/getApiKey/toolExecution/beforeToolCall/afterToolCall`）；删除的符号见 3.3 |
 | `packages/agent/src/agent-loop.ts` | 同名 | `AgentEventSink`、`runAgentLoop`（导出）；内部 `runLoop`、`declareToolChanges`、`withToolChanges`、`NO_CHANGES`、`streamAssistantResponse`、`failToolCallsFromTruncatedMessage`、`executeToolCalls`、`executeToolCallsSequential`、`executeToolCallsParallel`、`PreparedToolCall`、`ImmediateToolCallOutcome`、`ExecutedToolCallOutcome`、`FinalizedToolCallOutcome`、`ToolCallHooks`、`ToolUpdateSink`、`FinalizedToolCallEntry`、`prepareToolCall`、`emitToolExecutionUpdate`、`executePreparedToolCall`、`finalizeExecutedToolCall`、`createErrorToolResult`、`emitToolExecutionEnd`、`createToolResultMessage`、`emitToolResultMessage` | 同名 | 同名，裁剪：`runAgentLoop` 显式接收 `streamFn`；`ToolCallHooks` 由导出改私有；删除 `agentLoop` / `createAgentStream` / `agentLoopContinue` / `runAgentLoopContinue` / `runToolCall` / `RunToolCallOptions` / `shouldTerminateToolBatch` / `prepareToolCallArguments` / `ExecutedToolCallBatch` / `DEFAULT_AGENT_IDENTITY` |
 | `packages/agent/src/agent.ts` | 同名 | 导出 `AgentInitialState`、`AgentOptions`、`Agent`；内部 `defaultConvertToLlm`、`EMPTY_USAGE`、`DEFAULT_MODEL`、`MutableAgentState`、`createMutableAgentState`、`ActiveRun`；`Agent` 方法：`constructor`、`subscribe`、`state`、`signal`、`abort`、`prompt`、`normalizePromptInput`、`createContextSnapshot`、`createLoopConfig`、`finishRun` | 同名 | 同名，收窄（`AgentOptions.streamFn` 必传；无队列 / reset / continue / waitForIdle 等） |
 | `packages/agent/src/index.ts` | 同名 | 导出 `agent.ts`、`agent-loop.ts`、`types.ts` | 同名 | 收窄导出列表 |
@@ -93,7 +142,7 @@
 | `packages/ai/test/validation.test.ts` | 同名 | 4 个用例 + 本地辅助 `echoTool`、`countTool`、`call` | 同名测试文件 | 改写；本地辅助 `[新增]` |
 | `docs/stage-02-agent-loop.md` | 无 | - | - | `[新增]` |
 
-### 2.2 修改文件
+### 3.2 修改文件
 
 | 本工程文件 | 原项目对应 | 本阶段修改内容 | 状态 |
 |---|---|---|---|
@@ -105,19 +154,19 @@
 | `packages/ai/test/faux.test.ts` | `[新增]`（M1 自写文件） | 上下文改用 `normalizeContext`，usage 断言改 `toMatchObject` | 修改（自写文件） |
 | `package.json`、`package-lock.json` | 原仓库根配置 | 根依赖清理：删除未使用的 `@types/cross-spawn`（`partial-json` / `cross-spawn` 的删除见 M3） | 重写 / 更新 |
 
-### 2.3 删除 / 推迟的原项目代码
+### 3.3 删除 / 推迟的原项目代码
 
 - `packages/agent/src/stream-fn.ts`（原项目同名文件）：默认 streamFn 全局注册删除，`AgentOptions.streamFn` 改为必传。
 - `packages/ai/src/utils/identity.ts`（原项目同名文件）：`ClientIdentity` / `PI_ATTRIBUTION` / `mergeClientIdentity` 当前请求头不发送归属字段。
 - `packages/agent/src/types.ts` 删除：`QueueMode`、`AgentTurnContext`、`AgentTurnDecision`、`FinishTurn`、`AgentLoopTurnUpdate`、`PrepareRequestContext`、`AgentRequestUpdate`、`PrepareRequest`、`PrepareNextTurnContext`、`ThinkingLevel`。
-- `packages/agent/src/agent-loop.ts` 删除：见 2.1 该行「状态与差异」列；`packages/agent/src/agent.ts` 删除：`QueueMode` re-export、`PendingMessageQueue`、`steeringMode` / `followUpMode`、`steer` / `followUp`、`clearSteeringQueue` / `clearFollowUpQueue` / `clearAllQueues`、`hasQueuedMessages` / `peekQueuedMessages`、`waitForIdle`、`reset`、`continue` 等。
+- `packages/agent/src/agent-loop.ts` 删除：见 3.1 该行「状态与差异」列；`packages/agent/src/agent.ts` 删除：`QueueMode` re-export、`PendingMessageQueue`、`steeringMode` / `followUpMode`、`steer` / `followUp`、`clearSteeringQueue` / `clearFollowUpQueue` / `clearAllQueues`、`hasQueuedMessages` / `peekQueuedMessages`、`waitForIdle`、`reset`、`continue` 等。
 
-## 三、M2 新增功能的调用链路
+## 四、M2 新增功能的调用链路
 
 > 本阶段只写 M2 引入的 loop、工具执行钩子与 `Agent` 包装链路；M1 的 `stream` / 事件流见阶段一文档。
 > 说明：CLI 只通过 `Agent` 驱动；测试用 `runAgentLoop` 直接驱动循环（`agent-loop.test.ts` 内的 `runLoopToCompletion` 辅助）。
 
-### 3.1 入口
+### 4.1 入口
 
 ```text
 new Agent(options) → createMutableAgentState(options.initialState)
@@ -134,7 +183,7 @@ agent.prompt(input)
 
 `createContextSnapshot()` 拷贝 `state.messages` 与 `state.tools`；`createLoopConfig()` 把 `model`、`toolExecution`、`beforeToolCall`、`afterToolCall`、`convertToLlm`、`transformContext`、`getApiKey` 装进 `AgentLoopConfig`。
 
-### 3.2 `runAgentLoop` → `runLoop` 主循环
+### 4.2 `runAgentLoop` → `runLoop` 主循环
 
 ```text
 runAgentLoop(prompts, context, config, emit, signal, streamFn)
@@ -167,7 +216,7 @@ runAgentLoop(prompts, context, config, emit, signal, streamFn)
 
 终止条件只有三个：assistant 返回 `error/aborted`、assistant 没有 `toolCall`、或流过程抛错由上层处理；没有 `maxTurns`。
 
-### 3.3 请求前：`declareToolChanges`（工具声明差异）
+### 4.3 请求前：`declareToolChanges`（工具声明差异）
 
 ```text
 declareToolChanges(context, pendingMessages)
@@ -190,7 +239,7 @@ declareToolChanges(context, pendingMessages)
 
 `withToolChanges` 会删除原来的两个字段，只在非空时写回 `toolsAdded` / `toolsRemoved`。声明之外，实际可执行的工具仍是 `context.tools`。
 
-### 3.4 单轮请求：`streamAssistantResponse`
+### 4.4 单轮请求：`streamAssistantResponse`
 
 ```text
 streamAssistantResponse(context, config, signal, emit, streamFn)
@@ -219,7 +268,7 @@ streamAssistantResponse(context, config, signal, emit, streamFn)
 
 `normalizeContext` 在当前调用里只收到 `{ messages }`，不会额外插入 system 消息；它是 M2 新增的 transcript 入口，保证 `streamFn` 收到 `TranscriptContext`。M3 的 OpenAI 适配器就是从这份 `llmContext` 通过 `collapseSystemMessages` + `getCurrentTools` 还原 system prompt 与工具。
 
-### 3.5 工具批次：`executeToolCalls`
+### 4.5 工具批次：`executeToolCalls`
 
 ```text
 executeToolCalls(currentContext, assistantMessage, config, signal, emit)
@@ -306,7 +355,7 @@ for toolCall:
 
 **`length` 截断保护**：`failToolCallsFromTruncatedMessage(toolCalls, emit)` 不调用工具，逐个 `emit tool_execution_start` → `createErrorToolResult("... hit the output token limit, so its arguments may be truncated ...")` → `emitToolExecutionEnd` → `createToolResultMessage` → `emitToolResultMessage`。这样每个被截断的 `toolCall` 都有对应的错误结果消息，模型可以重发。
 
-### 3.6 `Agent` 生命周期与状态更新链
+### 4.6 `Agent` 生命周期与状态更新链
 
 ```text
 agent.prompt(input)
@@ -352,7 +401,7 @@ switch event.type：
 - `agent.abort()` 调用 `activeRun.abortController.abort()`；此后工具链与 `streamFn` 拿到的 `signal.aborted` 为 true，进而走上面各处的 `Operation aborted` / `aborted` 分支，loop 最终以 `agent_end` 收束。
 - `subscribe(listener)` 返回取消订阅函数（从 `listeners` Set 删除）；事件按订阅顺序逐个 await，因此监听者的异步工作也算在本次 run 的完成时间内。
 
-## 四、与原实现的差异
+## 五、与原实现的差异
 
 1. **包名/导入路径**：`@earendil-works/pi-ai` → `@mini-pi/ai`；新增本地包 `@mini-pi/agent`；
    `@earendil-works/pi-schema@1.10.0` 从 npm 安装（版本与原仓库一致）。
@@ -362,14 +411,14 @@ switch event.type：
 4. **按验收裁剪的状态机**：见上文「已删除、推迟到后续阶段的原实现机制」表。
    `AgentOptions.streamFn` 由「可省略 + 全局默认」收窄为必传（M3 CLI/测试均显式传），
    `StreamFn` 明确为 `(model, context, options?) => AssistantMessageEventStream`。
-5. **`packages/ai` 类型收窄**：M2 不再为原仓库未使用的 provider 高级选项保留字段（见 2.2）。
+5. **`packages/ai` 类型收窄**：M2 不再为原仓库未使用的 provider 高级选项保留字段（见 3.2）。
    `transcript.ts` 只保留回放/差异计算所需函数；M3 适配器用 `normalizeContext` + `collapseSystemMessages`
    构造请求消息，用 `getCurrentTools` 取当前工具集。
 6. **测试范围**：原仓库 `packages/agent/test` 有 6 个文件 6787 行（含 `proxy.test.ts`、`e2e.test.ts`、
    `agent-tool-typebox.test.ts`）。本阶段保留 2 个测试文件共 22 个用例（agent-loop 13 + agent 9），
    覆盖 2.1–2.8；被删除机制的用例也相应删除，随 M6 重新补回。
 
-## 五、验证结果
+## 六、验证结果
 
 - `npm run check`：类型检查 0 错误；**15 个测试文件、98 个用例全部通过**（M1+M2+M3+M4 全量）：
   - `packages/ai`：event-stream 9、faux 6、openai-completions 7、transcript 7、validation 4
@@ -378,7 +427,7 @@ switch event.type：
     agent-tools 1、session-manager 10
 - 未连接真实模型端点；全部 loop 行为由 faux 与 mock `streamFn` 驱动。
 
-## 六、给 M3 的接口说明
+## 七、给 M3 的接口说明
 
 - `Agent`（`prompt` / `abort` / `subscribe` / `state`）或低层 `runAgentLoop` 都可直接复用；
 - `AgentTool<TParameters, TDetails>` 的参数 schema 用 `@earendil-works/pi-schema` 的 `obj/str/int/arr` 构建，
